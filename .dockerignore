@@ -1,0 +1,16 @@
+# Only the Go backend, migrations and deploy scripts are needed in the image.
+.git
+.github
+web
+docs
+plans
+testing
+backups
+uploads
+data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example

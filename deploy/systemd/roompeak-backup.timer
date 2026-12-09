@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Roompeak backup
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

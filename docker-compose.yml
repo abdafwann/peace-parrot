@@ -1,3 +1,10 @@
+# Bounded log files for every service (Docker keeps logs forever by default).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   app:
     build:
@@ -5,17 +12,25 @@ services:
       dockerfile: Dockerfile
     container_name: roompeak-backend
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8080:8080"
+      # Voice media (WebRTC) for every call goes through this one UDP port.
+      - "${VOICE_UDP_PORT:-50000}:${VOICE_UDP_PORT:-50000}/udp"
     environment:
       - SERVER_PORT=8080
       - DB_PATH=/app/data/peace-parrot.db
       - MIGRATIONS_PATH=/app/migrations
-      - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET to a strong private value}
-      - JWT_EXPIRY_DAYS=${JWT_EXPIRY_DAYS:-7}
-      - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME:-}
-      - CLOUDINARY_API_KEY=${CLOUDINARY_API_KEY:-}
-      - CLOUDINARY_API_SECRET=${CLOUDINARY_API_SECRET:-}
+      - SESSION_TTL_DAYS=${SESSION_TTL_DAYS:-7}
+      - VOICE_UDP_PORT=${VOICE_UDP_PORT:-50000}
+      # Public IP(s) of this host; required for voice from outside the host.
+      - VOICE_PUBLIC_IPS=${VOICE_PUBLIC_IPS:-}
+      - VOICE_STUN_URLS=${VOICE_STUN_URLS:-}
+      - TURN_URLS=${TURN_URLS:-}
+      - TURN_SECRET=${TURN_SECRET:-}
+      # Optional; otherwise a one-time setup code is printed in the log.
+      - ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
     volumes:
       - roompeak_data:/app/data
       - roompeak_uploads:/app/uploads
@@ -27,21 +42,60 @@ services:
       timeout: 5s
       retries: 3
 
+  # Backs up the database and uploads every BACKUP_INTERVAL_HOURS into the
+  # roompeak_backups volume. Copy them off the server regularly (see
+  # deploy/README.md).
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: roompeak-backup
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - app
+    working_dir: /app
+    entrypoint: ["/app/scripts/backup-loop.sh"]
+    environment:
+      - DB_PATH=/app/data/peace-parrot.db
+      - UPLOADS_DIR=/app/uploads
+      - BACKUP_DIR=/app/backups
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+      - RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - roompeak_data:/app/data
+      - roompeak_uploads:/app/uploads # writable so restore-db.sh can restore files
+      - roompeak_backups:/app/backups
+    healthcheck:
+      disable: true
+
+  # Optional TURN relay for clients whose networks block UDP to the SFU.
+  # Start with: docker compose --profile turn up -d
   coturn:
     image: coturn/coturn:latest
     container_name: roompeak-coturn
     restart: unless-stopped
+    profiles: ["turn"]
+    logging: *default-logging
     network_mode: "host" # Host networking is recommended for TURN/STUN relay to avoid NAT bottleneck
     volumes:
       - ./deploy/coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
-    command: ["-c", "/etc/coturn/turnserver.conf"]
+    environment:
+      - TURN_SECRET=${TURN_SECRET:-}
+    entrypoint: ["sh", "-c"]
+    command:
+      - '[ $${#TURN_SECRET} -ge 16 ] || { echo "TURN_SECRET (16+ chars) is required" >&2; exit 1; }; exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$$TURN_SECRET"'
 
 volumes:
   roompeak_data:
     driver: local
   roompeak_uploads:
     driver: local
+  roompeak_backups:
+    driver: local
 
 networks:
   roompeak_net:
+    # Fixed name so deploy/cloudflare/docker-compose.tunnel.yml can join it.
+    name: roompeak_net
     driver: bridge

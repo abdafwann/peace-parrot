@@ -2,8 +2,8 @@
 # Stage 1: Build
 FROM golang:1.26.6-alpine AS builder
 
-# Install build dependencies
-RUN apk add --no-cache gcc musl-dev git
+# Install build dependencies (SQLite is pure Go, so no C toolchain is needed)
+RUN apk add --no-cache git
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ RUN go mod download
 COPY . .
 
 # Build static binary with optimizations
-RUN CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w -extldflags '-static'" -o /app/server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /app/server ./cmd/server
 
 # Stage 2: Runtime
 FROM alpine:3.21
@@ -30,9 +30,11 @@ WORKDIR /app
 # Copy binary and migrations from builder
 COPY --from=builder /app/server /app/server
 COPY --from=builder /app/migrations /app/migrations
+COPY --from=builder /app/deploy/scripts /app/scripts
 
 # Create storage directories
-RUN mkdir -p /app/data /app/uploads && \
+RUN mkdir -p /app/data /app/uploads /app/backups && \
+    chmod +x /app/scripts/*.sh && \
     chown -R appuser:appgroup /app
 
 USER appuser
@@ -45,6 +47,8 @@ ENV SERVER_PORT=8080 \
     SERVER_WRITE_TIMEOUT=30
 
 EXPOSE 8080
+# Voice media (VOICE_UDP_PORT)
+EXPOSE 50000/udp
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
