@@ -147,20 +147,23 @@ func (s *Store) ValidateCode(code string) (*Invite, error) {
 	return inv, nil
 }
 
-func (s *Store) MarkUsed(code string, usedBy string) error {
-	cleanCode := strings.TrimSpace(strings.ToUpper(code))
-	query := `
-		UPDATE invites
-		SET used = 1, used_by = ?
-		WHERE UPPER(code) = UPPER(?)
-	`
-	res, err := s.db.Exec(query, usedBy, cleanCode)
+// ClaimTx marks an unused invite as used by userID within tx. It fails with
+// ErrInviteUsed when the code is unknown or already taken, so two concurrent
+// registrations can never share one invite.
+func (s *Store) ClaimTx(tx *sql.Tx, code, userID string) error {
+	res, err := tx.Exec(
+		`UPDATE invites SET used = 1, used_by = ? WHERE UPPER(code) = UPPER(?) AND used = 0`,
+		userID, strings.TrimSpace(code),
+	)
 	if err != nil {
-		return fmt.Errorf("failed to mark invite as used: %w", err)
+		return fmt.Errorf("failed to claim invite: %w", err)
 	}
-	rows, _ := res.RowsAffected()
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if rows == 0 {
-		return ErrInviteNotFound
+		return ErrInviteUsed
 	}
 	return nil
 }

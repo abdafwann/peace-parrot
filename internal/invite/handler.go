@@ -10,8 +10,13 @@ import (
 )
 
 type Handler struct {
-	store *Store
+	store      *Store
+	setupValid func(code string) bool
 }
+
+// SetSetupCheck lets Validate accept the first-admin setup token, so the
+// register form can show it as valid.
+func (h *Handler) SetSetupCheck(valid func(code string) bool) { h.setupValid = valid }
 
 func NewHandler(store *Store) *Handler {
 	return &Handler{store: store}
@@ -64,6 +69,10 @@ func (h *Handler) Validate(c echo.Context) error {
 	code := strings.TrimSpace(c.Param("code"))
 	if code == "" {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Invite code parameter is required", nil)
+	}
+
+	if h.setupValid != nil && h.setupValid(code) {
+		return c.JSON(http.StatusOK, map[string]interface{}{"valid": true, "setup": true})
 	}
 
 	_, err := h.store.ValidateCode(code)

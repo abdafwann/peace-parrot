@@ -24,14 +24,18 @@ import (
 	"github.com/abdafwann/peace-parrot/internal/user"
 	"github.com/abdafwann/peace-parrot/internal/voice"
 	"github.com/abdafwann/peace-parrot/internal/websocket"
-	"github.com/abdafwann/peace-parrot/pkg/cloudinary"
 	"github.com/abdafwann/peace-parrot/pkg/config"
 	dbpkg "github.com/abdafwann/peace-parrot/pkg/database"
 	"github.com/abdafwann/peace-parrot/pkg/middleware"
 	"github.com/labstack/echo/v4"
+	echomw "github.com/labstack/echo/v4/middleware"
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	}
+
 	// Load configuration
 	cfg := config.Load()
 	if err := cfg.Validate(); err != nil {
@@ -53,8 +57,15 @@ func main() {
 	defer db.Close()
 	log.Println("Database connected!")
 
-	// Initialize JWT manager
-	jwtMgr := auth.NewJWTManager(cfg.JWT.Secret, cfg.JWT.Expiry)
+	// Login sessions: opaque tokens stored hashed in the database.
+	sessions := auth.NewSessionManager(db, time.Duration(cfg.Session.TTLDays)*24*time.Hour)
+	go func() {
+		for ; ; time.Sleep(time.Hour) {
+			if err := sessions.DeleteExpired(); err != nil {
+				log.Printf("session cleanup failed: %v", err)
+			}
+		}
+	}()
 
 	// Initialize WebSocket hub
 	hub := websocket.NewHub()
@@ -66,8 +77,12 @@ func main() {
 	inviteStore := invite.NewStore(db)
 	inviteHandler := invite.NewHandler(inviteStore)
 	moderationStore := moderation.NewStore(db)
-	authHandler := auth.NewAuthHandler(userStore, inviteStore, jwtMgr, moderationStore)
-	requireAuth := auth.JWTMiddleware(jwtMgr, moderationStore)
+	authHandler := auth.NewAuthHandler(userStore, inviteStore, sessions, moderationStore)
+	authHandler.SetSocketCloser(hub)
+	if err := configureSetupToken(authHandler, inviteHandler, userStore, cfg.Server.AdminSetupToken); err != nil {
+		log.Fatalf("Failed to prepare admin setup: %v", err)
+	}
+	requireAuth := auth.AuthMiddleware(sessions, moderationStore)
 
 	// Channel handler
 	channelStore := channel.NewStore(db)
@@ -76,23 +91,40 @@ func main() {
 	// Message handler
 	messageStore := message.NewStore(db)
 	messageHandler := message.NewHandler(messageStore, userStore)
+	messageHandler.SetMessageNotifier(func(msg *message.Message, requestID string) {
+		hub.BroadcastToChannel(msg.ChannelID, "message", map[string]interface{}{
+			"channelId": msg.ChannelID, "id": msg.ID, "requestId": requestID,
+			"authorId": msg.AuthorID, "authorName": msg.AuthorName, "authorAvatarUrl": msg.AuthorAvatarURL,
+			"content": msg.Content, "attachments": msg.Attachments, "createdAt": msg.CreatedAt.UTC().Format(time.RFC3339Nano),
+		})
+	})
+	messageHandler.SetEditNotifier(func(msg *message.Message) {
+		editedAt := ""
+		if msg.EditedAt != nil {
+			editedAt = msg.EditedAt.UTC().Format(time.RFC3339Nano)
+		}
+		hub.BroadcastToChannel(msg.ChannelID, "message_edit", map[string]string{
+			"channelId": msg.ChannelID, "messageId": msg.ID, "content": msg.Content, "editedAt": editedAt,
+		})
+	})
+	messageHandler.SetDeleteNotifier(func(channelID, messageID string) {
+		hub.BroadcastToChannel(channelID, "message_delete", map[string]string{"channelId": channelID, "messageId": messageID})
+	})
+	messageHandler.SetChannelChecker(channelStore)
 	reactionHandler := message.NewReactionHandler(messageStore)
+	reactionHandler.SetReactionNotifier(func(channelID, messageID string) {
+		hub.BroadcastToChannel(channelID, "reaction_changed", map[string]string{"channelId": channelID, "messageId": messageID})
+	})
 	pinHandler := message.NewPinHandler(messageStore)
 
-	// Moderation handler
-	moderationHandler := moderation.NewHandler(moderationStore, func(userID string) {
-		hub.DisconnectUser(userID)
-	})
-
-	// Cloudinary client
-	cld := cloudinary.NewClient(cloudinary.Config{
-		CloudName: cfg.Cloudinary.CloudName,
-		APIKey:    cfg.Cloudinary.APIKey,
-		APISecret: cfg.Cloudinary.APISecret,
-	})
+	// Uploads: every file reference in messages, profiles, and sounds must
+	// point to a recorded upload owned by the user.
+	uploadStore := upload.NewStore(db)
+	messageHandler.SetUploadLookup(uploadStore)
 
 	// User handler
-	userHandler := user.NewHandler(userStore, cld)
+	userHandler := user.NewHandler(userStore)
+	userHandler.SetUploadLookup(uploadStore)
 	userHandler.SetProfileUpdateNotifier(func(profile user.UserResponse) {
 		hub.BroadcastAll("user_profile_updated", profile)
 	})
@@ -100,11 +132,12 @@ func main() {
 
 	// Server settings handler
 	serverStore := server.NewStore(db)
-	serverHandler := server.NewHandler(serverStore, userStore, moderationStore, cld, hub)
+	serverHandler := server.NewHandler(serverStore, userStore, moderationStore, hub)
 
 	// Soundboard handler
 	soundboardStore := soundboard.NewStore(db)
 	soundboardHandler := soundboard.NewHandler(soundboardStore, hub, userStore)
+	soundboardHandler.SetUploadLookup(uploadStore)
 
 	// Voice handler - needs broadcast function from hub
 	var wsHandler *WebSocketHandler
@@ -131,23 +164,32 @@ func main() {
 	voiceHandler.SetVoiceAccessChecker(moderationStore)
 	voiceHandler.SetChannelChecker(channelStore)
 	serverHandler.SetVoiceMuteNotifier(voiceHandler.SetAdminMute)
-	moderationHandler.SetVoiceMuteNotifier(voiceHandler.SetAdminMute)
+	serverHandler.SetSessionRevoker(sessions.RevokeUser)
 
-	// Create Echo instance
-	e := echo.New()
-	e.HideBanner = true
+	stunURLs := cfg.Voice.STUNURLs
+	if len(stunURLs) == 0 {
+		stunURLs = voice.DefaultSTUNURLs
+	}
+	if err := voiceHandler.GetSFU().Configure(voice.NetworkConfig{
+		UDPPort:   cfg.Voice.UDPPort,
+		PublicIPs: cfg.Voice.PublicIPs,
+		STUNURLs:  stunURLs,
+	}); err != nil {
+		log.Fatalf("Failed to configure voice networking: %v", err)
+	}
+	if cfg.Voice.UDPPort > 0 {
+		log.Printf("Voice media on UDP port %d (public IPs: %v)", cfg.Voice.UDPPort, cfg.Voice.PublicIPs)
+	}
+	turn := voice.TURNConfig{URLs: cfg.Voice.TURNURLs, Secret: cfg.Voice.TURNSecret}
 
-	// Global middleware
-	e.Use(middleware.PanicRecoveryMiddleware)
-	e.Use(middleware.RequestLoggerMiddleware)
-	e.Use(middleware.SecurityHeadersMiddleware())
-	e.Use(middleware.CORSMiddleware(cfg.Server.AllowedOrigins...))
+	e := newEcho(cfg)
 
 	// Health check endpoint
 	e.GET("/health", healthCheck(db))
 
 	// WebSocket endpoint
-	wsHandler = NewWebSocketHandler(hub, voiceHandler, messageHandler, jwtMgr, cfg.Server.AllowedOrigins, moderationStore)
+	wsHandler = NewWebSocketHandler(hub, voiceHandler, sessions, cfg.Server.AllowedOrigins, moderationStore)
+	wsHandler.SetSoundboard(soundboardStore)
 	e.GET("/ws", wsHandler.HandleWebSocket)
 
 	// API routes
@@ -178,8 +220,6 @@ func main() {
 	userHandler.RegisterBlockRoutes(api, requireAuth)
 	api.GET("/users/me", userHandler.GetMe, requireAuth)
 	api.PATCH("/users/me", userHandler.UpdateMe, requireAuth)
-	api.POST("/users/me/avatar", userHandler.UploadAvatar, requireAuth)
-	api.POST("/users/me/banner", userHandler.UploadBanner, requireAuth)
 
 	// Rate limiters
 	registerLimiter := auth.NewRateLimiter(5, time.Minute)
@@ -190,6 +230,14 @@ func main() {
 	authGroup := api.Group("/auth")
 	authGroup.POST("/login", authHandler.Login)
 	authGroup.POST("/register", authHandler.Register, auth.RateLimitMiddleware(registerLimiter))
+	authGroup.POST("/logout", authHandler.Logout, requireAuth)
+	authGroup.POST("/password", authHandler.ChangePassword, requireAuth)
+	api.GET("/voice/ice-servers", func(c echo.Context) error {
+		return c.JSON(http.StatusOK, map[string]interface{}{
+			"iceServers": voice.ClientICEServers(stunURLs, turn, auth.GetUserID(c), time.Now()),
+		})
+	}, requireAuth)
+	authGroup.POST("/logout-all", authHandler.LogoutAll, requireAuth)
 
 	// Invites routes
 	api.GET("/invites/validate/:code", inviteHandler.Validate)
@@ -226,23 +274,13 @@ func main() {
 	messages.DELETE("/:id/reactions/:emoji", reactionHandler.RemoveReaction)
 	messages.GET("/:id/reactions", reactionHandler.GetReactions)
 
-	// Moderation routes
-	mod := api.Group("/moderation")
-	mod.Use(requireAuth, auth.RequireAdminMiddleware(userStore))
-	mod.POST("/kick/:userId", moderationHandler.Kick)
-	mod.POST("/ban/:userId", moderationHandler.Ban)
-	mod.DELETE("/ban/:userId", moderationHandler.Unban)
-	mod.POST("/mute/:userId", moderationHandler.Mute)
-	mod.DELETE("/mute/:userId", moderationHandler.Unmute)
-	mod.GET("/status/:userId", moderationHandler.CheckStatus)
-
 	// Soundboard routes
 	api.GET("/soundboard", soundboardHandler.List, requireAuth)
-	api.POST("/soundboard", soundboardHandler.Create, requireAuth)
+	api.POST("/soundboard", soundboardHandler.Create, requireAuth, auth.RateLimitMiddleware(uploadLimiter))
 	api.DELETE("/soundboard/:id", soundboardHandler.Delete, requireAuth)
 
 	// File / Media upload routes
-	uploadHandler := upload.NewHandler(cld, "uploads")
+	uploadHandler := upload.NewHandler(uploadStore, "uploads")
 	api.POST("/upload", uploadHandler.UploadFile, requireAuth, auth.RateLimitMiddleware(uploadLimiter))
 
 	upload.RegisterPrivateFiles(e, "uploads", requireAuth)
@@ -312,4 +350,44 @@ func healthCheck(db *dbpkg.DB) echo.HandlerFunc {
 			"time":   time.Now().UTC().Format(time.RFC3339),
 		})
 	}
+}
+
+// clientIPExtractor reads the client address from X-Forwarded-For, believing
+// only hops added by trusted proxies so direct clients cannot spoof it.
+// Without TRUSTED_PROXIES, loopback and private networks count as the proxy.
+// Config validation has already rejected malformed entries.
+func clientIPExtractor(trusted []string) echo.IPExtractor {
+	nets, _ := config.ParseTrustedProxies(trusted)
+	if nets == nil {
+		return echo.ExtractIPFromXFFHeader()
+	}
+	options := []echo.TrustOption{
+		echo.TrustLoopback(false),
+		echo.TrustLinkLocal(false),
+		echo.TrustPrivateNet(false),
+	}
+	for _, network := range nets {
+		options = append(options, echo.TrustIPRange(network))
+	}
+	return echo.ExtractIPFromXFFHeader(options...)
+}
+
+// newEcho builds the Echo instance with the global middleware, client IP
+// policy and server timeouts shared by every route.
+func newEcho(cfg *config.Config) *echo.Echo {
+	e := echo.New()
+	e.HideBanner = true
+	e.IPExtractor = clientIPExtractor(cfg.Server.TrustedProxies)
+	e.Server.ReadHeaderTimeout = 10 * time.Second
+	e.Server.ReadTimeout = time.Duration(cfg.Server.ReadTimeout) * time.Second
+	e.Server.WriteTimeout = time.Duration(cfg.Server.WriteTimeout) * time.Second
+	e.Server.IdleTimeout = 120 * time.Second
+
+	e.Use(middleware.PanicRecoveryMiddleware)
+	e.Use(middleware.RequestLoggerMiddleware)
+	e.Use(middleware.SecurityHeadersMiddleware())
+	e.Use(middleware.CORSMiddleware(cfg.Server.AllowedOrigins...))
+	// Uploads are 10 MB plus multipart framing; everything else is far smaller.
+	e.Use(echomw.BodyLimit("12M"))
+	return e
 }

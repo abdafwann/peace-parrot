@@ -59,13 +59,12 @@ func (s *Store) ensureDefaultSettings() error {
 		// Find first admin or owner user
 		var ownerID string
 		_ = s.db.QueryRow("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").Scan(&ownerID)
-		if ownerID == "" {
-			ownerID = "system"
-		}
+		// Before the first account exists the owner stays NULL;
+		// ResolveOwnerID hands it to the first admin later.
 
 		query := `
 			INSERT INTO server_settings (id, name, description, icon_url, icon_public_id, owner_id, slow_mode_seconds, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?)
 		`
 		_, err = s.db.Exec(query,
 			uuid.New().String(),
@@ -320,4 +319,25 @@ func (s *Store) DeleteRole(id string) error {
 		return errors.New("role not found")
 	}
 	return nil
+}
+
+// ResolveOwnerID returns the server owner. Settings are created at startup,
+// often before any account exists, which leaves a placeholder owner. When the
+// stored owner is not a real user, ownership passes to the earliest admin.
+func (s *Store) ResolveOwnerID() (string, error) {
+	_, err := s.db.Exec(`
+		UPDATE server_settings
+		SET owner_id = (SELECT id FROM users WHERE LOWER(role) = 'admin' ORDER BY created_at ASC LIMIT 1),
+			updated_at = CURRENT_TIMESTAMP
+		WHERE (owner_id IS NULL OR owner_id NOT IN (SELECT id FROM users))
+			AND EXISTS (SELECT 1 FROM users WHERE LOWER(role) = 'admin')`)
+	if err != nil {
+		return "", err
+	}
+	var ownerID string
+	err = s.db.QueryRow("SELECT COALESCE(owner_id, '') FROM server_settings LIMIT 1").Scan(&ownerID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return ownerID, err
 }

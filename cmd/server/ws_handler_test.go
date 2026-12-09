@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,14 +12,12 @@ import (
 	"github.com/abdafwann/peace-parrot/internal/auth"
 	"github.com/abdafwann/peace-parrot/internal/channel"
 	"github.com/abdafwann/peace-parrot/internal/database"
-	"github.com/abdafwann/peace-parrot/internal/message"
 	"github.com/abdafwann/peace-parrot/internal/moderation"
 	"github.com/abdafwann/peace-parrot/internal/server"
 	"github.com/abdafwann/peace-parrot/internal/user"
 	"github.com/abdafwann/peace-parrot/internal/voice"
 	"github.com/abdafwann/peace-parrot/internal/websocket"
 	dbpkg "github.com/abdafwann/peace-parrot/pkg/database"
-	"github.com/golang-jwt/jwt/v5"
 	gws "github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
 )
@@ -37,19 +34,19 @@ func (b *banDuringRegistration) IsUserBanned(string) (bool, error) {
 
 func TestWebSocketClosesIfBanOccursDuringRegistration(t *testing.T) {
 	checker := &banDuringRegistration{}
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	token, err := manager.GenerateToken("user", "user")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hub := websocket.NewHub()
 	go hub.Run()
-	h := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), nil, manager, nil, checker)
+	h := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), manager, nil, checker)
 	e := echo.New()
 	e.GET("/ws", h.HandleWebSocket)
 	srv := httptest.NewServer(e)
 	defer srv.Close()
-	conn, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws?token="+token, nil)
+	conn, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +71,49 @@ type neverBanned struct{}
 
 func (neverBanned) IsUserBanned(string) (bool, error) { return false, nil }
 
+func TestWebSocketDoesNotBroadcastUnpersistedReactions(t *testing.T) {
+	manager := newTestSessions(t, 24*time.Hour)
+	token, err := manager.GenerateToken("user", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := websocket.NewHub()
+	go hub.Run()
+	h := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), manager, nil, neverBanned{})
+	e := echo.New()
+	e.GET("/ws", h.HandleWebSocket)
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	conn, _, err := dialWS(srv.URL, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, msg := range []websocket.Message{
+		{Type: "channel_join", ChannelID: "room", Payload: json.RawMessage(`{"channelId":"room"}`)},
+		{Type: "reaction_add", Payload: json.RawMessage(`{"messageId":"m","channelId":"room","emoji":"👍"}`)},
+		{Type: "reaction_remove", Payload: json.RawMessage(`{"messageId":"m","channelId":"room","emoji":"👍"}`)},
+		{Type: "typing_stop", ChannelID: "room", Payload: json.RawMessage(`{"channelId":"room"}`)},
+	} {
+		if err := conn.WriteJSON(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var received websocket.Message
+		if err := conn.ReadJSON(&received); err != nil {
+			t.Fatal(err)
+		}
+		if received.Type == "reaction_add" || received.Type == "reaction_remove" || received.Type == "reaction_changed" {
+			t.Fatalf("unpersisted reaction was broadcast: %s", received.Type)
+		}
+		if received.Type == "typing_stop" {
+			break
+		}
+	}
+}
+
 type voiceChannel struct{}
 
 func (voiceChannel) GetChannelByID(id string) (*channel.Channel, error) {
@@ -93,7 +133,7 @@ func TestInvalidVoiceSwitchKeepsCurrentSession(t *testing.T) {
 	v.SetBanChecker(neverBanned{})
 	v.SetMuteChecker(notMuted{})
 	v.SetChannelChecker(voiceChannel{})
-	h := NewWebSocketHandler(nil, v, nil, nil, nil, neverBanned{})
+	h := NewWebSocketHandler(nil, v, nil, nil, neverBanned{})
 	client := &websocket.Client{ID: "connection", UserID: "user", Username: "user"}
 	h.handleMessage(client, &websocket.Message{Type: "voice_join", Payload: json.RawMessage(`{"channelId":"room"}`)})
 	h.handleMessage(client, &websocket.Message{Type: "voice_join", Payload: json.RawMessage(`{"channelId":"text-room"}`)})
@@ -103,7 +143,7 @@ func TestInvalidVoiceSwitchKeepsCurrentSession(t *testing.T) {
 }
 
 func TestClosingAnotherSocketDoesNotRemoveVoice(t *testing.T) {
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	token, err := manager.GenerateToken("user", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -119,18 +159,17 @@ func TestClosingAnotherSocketDoesNotRemoveVoice(t *testing.T) {
 	v.SetBanChecker(neverBanned{})
 	v.SetMuteChecker(notMuted{})
 	v.SetChannelChecker(voiceChannel{})
-	h := NewWebSocketHandler(hub, v, nil, manager, nil, neverBanned{})
+	h := NewWebSocketHandler(hub, v, manager, nil, neverBanned{})
 	e := echo.New()
 	e.GET("/ws", h.HandleWebSocket)
 	srv := httptest.NewServer(e)
 	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?token=" + token
-	first, _, err := gws.DefaultDialer.Dial(url, nil)
+	first, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, _, err := gws.DefaultDialer.Dial(url, nil)
+	second, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +198,7 @@ func TestClosingAnotherSocketDoesNotRemoveVoice(t *testing.T) {
 }
 
 func TestVoiceSignalingReachesOnlyOwner(t *testing.T) {
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	token, err := manager.GenerateToken("user", "user")
 	if err != nil {
 		t.Fatal(err)
@@ -170,18 +209,17 @@ func TestVoiceSignalingReachesOnlyOwner(t *testing.T) {
 	v.SetBanChecker(neverBanned{})
 	v.SetMuteChecker(notMuted{})
 	v.SetChannelChecker(voiceChannel{})
-	h := NewWebSocketHandler(hub, v, nil, manager, nil, neverBanned{})
+	h := NewWebSocketHandler(hub, v, manager, nil, neverBanned{})
 	e := echo.New()
 	e.GET("/ws", h.HandleWebSocket)
 	srv := httptest.NewServer(e)
 	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?token=" + token
-	owner, _, err := gws.DefaultDialer.Dial(url, nil)
+	owner, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	other, _, err := gws.DefaultDialer.Dial(url, nil)
+	other, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,18 +264,18 @@ func TestVoiceSignalingReachesOnlyOwner(t *testing.T) {
 func TestVoiceSnapshotIsOrderedAfterPriorEvents(t *testing.T) {
 	hub := websocket.NewHub()
 	go hub.Run()
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	token, err := manager.GenerateToken("user", "user")
 	if err != nil {
 		t.Fatal(err)
 	}
 	v := voice.NewHandler(nil, nil)
-	h := NewWebSocketHandler(hub, v, nil, manager, nil, neverBanned{})
+	h := NewWebSocketHandler(hub, v, manager, nil, neverBanned{})
 	e := echo.New()
 	e.GET("/ws", h.HandleWebSocket)
 	srv := httptest.NewServer(e)
 	defer srv.Close()
-	conn, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws?token="+token, nil)
+	conn, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,21 +309,23 @@ func TestVoiceSnapshotIsOrderedAfterPriorEvents(t *testing.T) {
 }
 
 func TestWebSocketClosesWhenTokenExpires(t *testing.T) {
-	secret := "test-secret-key-12345678901234567890"
-	manager := auth.NewJWTManager(secret, 1)
-	claims := auth.Claims{UserID: "user", Username: "user", RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(2 * time.Second))}}
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+	db := newTestDB(t)
+	manager := auth.NewSessionManager(db, time.Hour)
+	token, err := manager.GenerateToken("user", "user")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hub := websocket.NewHub()
 	go hub.Run()
-	h := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), nil, manager, nil, neverBanned{})
+	h := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), manager, nil, neverBanned{})
+	h.sessionRecheck = 100 * time.Millisecond
+	// Expire the session once the socket is open.
+	time.AfterFunc(500*time.Millisecond, func() { _, _ = db.Exec(`UPDATE sessions SET expires_at = 1`) })
 	e := echo.New()
 	e.GET("/ws", h.HandleWebSocket)
 	srv := httptest.NewServer(e)
 	defer srv.Close()
-	conn, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws?token="+token, nil)
+	conn, _, err := dialWS(srv.URL, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,34 +342,6 @@ func TestWebSocketClosesWhenTokenExpires(t *testing.T) {
 			break
 		}
 	}
-}
-
-func TestMissingMessageEventsAreIgnored(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	if err := database.RunMigrations(dbPath, "../../migrations"); err != nil {
-		t.Fatal(err)
-	}
-	db, err := dbpkg.New(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	h := &WebSocketHandler{messageHandler: message.NewHandler(message.NewStore(db), nil)}
-	payload := json.RawMessage(`{"messageId":"missing","content":"hello"}`)
-
-	t.Run("edit", func(t *testing.T) {
-		result, err := h.handleMessageEdit("user", payload, "channel")
-		if err != nil || result != nil {
-			t.Fatalf("got result %v, error %v; want nil, nil", result, err)
-		}
-	})
-	t.Run("delete", func(t *testing.T) {
-		result, err := h.handleMessageDelete("user", payload, "channel")
-		if err != nil || result != nil {
-			t.Fatalf("got result %v, error %v; want nil, nil", result, err)
-		}
-	})
 }
 
 func TestBanDisconnectsActiveWebSocket(t *testing.T) {
@@ -352,20 +364,20 @@ func TestBanDisconnectsActiveWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	bans := moderation.NewStore(db)
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	memberToken, _ := manager.GenerateToken(member.ID, member.Username)
 	adminToken, _ := manager.GenerateToken(admin.ID, admin.Username)
 	hub := websocket.NewHub()
 	go hub.Run()
 	voiceHandler := voice.NewHandler(nil, nil)
-	ws := NewWebSocketHandler(hub, voiceHandler, nil, manager, nil, bans)
-	serverHandler := server.NewHandler(nil, users, bans, nil, hub)
+	ws := NewWebSocketHandler(hub, voiceHandler, manager, nil, bans)
+	serverHandler := server.NewHandler(nil, users, bans, hub)
 	e := echo.New()
 	e.GET("/ws", ws.HandleWebSocket)
-	e.POST("/ban/:userId", serverHandler.BanUser, auth.JWTMiddleware(manager, bans), auth.RequireAdminMiddleware(users))
+	e.POST("/ban/:userId", serverHandler.BanUser, auth.AuthMiddleware(manager, bans), auth.RequireAdminMiddleware(users))
 	httpServer := httptest.NewServer(e)
 	defer httpServer.Close()
-	conn, _, err := gws.DefaultDialer.Dial("ws"+strings.TrimPrefix(httpServer.URL, "http")+"/ws?token="+memberToken, nil)
+	conn, _, err := dialWS(httpServer.URL, memberToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,6 +411,81 @@ func TestBanDisconnectsActiveWebSocket(t *testing.T) {
 	}
 }
 
+func TestKickDeliversReasonThenClosesWebSocket(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	if err := database.RunMigrations(dbPath, "../../migrations"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbpkg.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	users := user.NewStore(db)
+	admin := &user.User{Username: "admin", PasswordHash: "unused"}
+	member := &user.User{Username: "member", PasswordHash: "unused"}
+	if err := users.CreateUser(admin); err != nil {
+		t.Fatal(err)
+	}
+	if err := users.CreateUser(member); err != nil {
+		t.Fatal(err)
+	}
+	bans := moderation.NewStore(db)
+	manager := newTestSessions(t, 24*time.Hour)
+	memberToken, _ := manager.GenerateToken(member.ID, member.Username)
+	adminToken, _ := manager.GenerateToken(admin.ID, admin.Username)
+	hub := websocket.NewHub()
+	go hub.Run()
+	voiceHandler := voice.NewHandler(nil, nil)
+	ws := NewWebSocketHandler(hub, voiceHandler, manager, nil, bans)
+	serverHandler := server.NewHandler(nil, users, bans, hub)
+	e := echo.New()
+	e.GET("/ws", ws.HandleWebSocket)
+	e.POST("/kick/:userId", serverHandler.KickUser, auth.AuthMiddleware(manager, bans), auth.RequireAdminMiddleware(users))
+	httpServer := httptest.NewServer(e)
+	defer httpServer.Close()
+	conn, _, err := dialWS(httpServer.URL, memberToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, httpServer.URL+"/kick/"+member.ID, nil)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer "+adminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("kick status = %d", resp.StatusCode)
+	}
+	sawReason := false
+	for {
+		var event websocket.Message
+		if err := conn.ReadJSON(&event); err != nil {
+			if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
+				t.Fatal("kicked user's connection remained open")
+			}
+			if !sawReason {
+				t.Fatal("connection closed before force_disconnect was delivered")
+			}
+			if !gws.IsCloseError(err, gws.ClosePolicyViolation) {
+				t.Fatalf("close error = %v, want policy violation", err)
+			}
+			break
+		}
+		if event.Type == "force_disconnect" {
+			sawReason = true
+		}
+	}
+}
+
 func TestWebSocketRejectsBannedUser(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	if err := database.RunMigrations(dbPath, "../../migrations"); err != nil {
@@ -416,17 +503,116 @@ func TestWebSocketRejectsBannedUser(t *testing.T) {
 	if err := moderation.NewStore(db).BanUser(member.ID, member.ID); err != nil {
 		t.Fatal(err)
 	}
-	manager := auth.NewJWTManager("test-secret-key-12345678901234567890", 1)
+	manager := newTestSessions(t, 24*time.Hour)
 	token, err := manager.GenerateToken(member.ID, member.Username)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewWebSocketHandler(nil, nil, nil, manager, nil, moderation.NewStore(db))
+	h := NewWebSocketHandler(nil, nil, manager, nil, moderation.NewStore(db))
 	e := echo.New()
-	req := httptest.NewRequest(http.MethodGet, "/ws?token="+token, nil)
+	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	req.Header.Set("Sec-WebSocket-Protocol", "roompeak-auth, "+token)
 	rec := httptest.NewRecorder()
 	_ = h.HandleWebSocket(e.NewContext(req, rec))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+}
+
+func TestPanicInWebSocketHandlerIsRecovered(t *testing.T) {
+	// A nil message handler makes the "message" event panic on a nil pointer.
+	h := NewWebSocketHandler(nil, voice.NewHandler(nil, nil), nil, nil, neverBanned{})
+	client := &websocket.Client{ID: "connection", UserID: "user", Username: "user"}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped the WebSocket handler: %v", r)
+		}
+	}()
+	h.safeHandleMessage(client, &websocket.Message{Type: "typing_start", Payload: json.RawMessage(`{"channelId":"c"}`)})
+}
+
+// newTestSessions returns a session manager backed by a fresh database.
+func newTestSessions(t *testing.T, ttl time.Duration) *auth.SessionManager {
+	t.Helper()
+	return auth.NewSessionManager(newTestDB(t), ttl)
+}
+
+// newTestDB returns a fresh, migrated database.
+func newTestDB(t *testing.T) *dbpkg.DB {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	if err := database.RunMigrations(dbPath, "../../migrations"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbpkg.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestLogoutClosesOnlyThatSessionsWebSocket(t *testing.T) {
+	sessions := newTestSessions(t, time.Hour)
+	hub := websocket.NewHub()
+	go hub.Run()
+	ws := NewWebSocketHandler(hub, voice.NewHandler(nil, nil), sessions, nil, neverBanned{})
+	authHandler := auth.NewAuthHandler(nil, nil, sessions, neverBanned{})
+	authHandler.SetSocketCloser(hub)
+	e := echo.New()
+	e.GET("/ws", ws.HandleWebSocket)
+	e.POST("/logout", authHandler.Logout, auth.AuthMiddleware(sessions, neverBanned{}))
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	laptop, _ := sessions.GenerateToken("user", "user")
+	phone, _ := sessions.GenerateToken("user", "user")
+	dial := func(token string) *gws.Conn {
+		conn, _, err := dialWS(srv.URL, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	laptopConn, phoneConn := dial(laptop), dial(phone)
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/logout", nil)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer "+laptop)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout status = %d", resp.StatusCode)
+	}
+
+	_ = laptopConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, _, err := laptopConn.ReadMessage(); err != nil {
+			if !gws.IsCloseError(err, gws.ClosePolicyViolation) {
+				t.Fatalf("logged-out socket error = %v, want policy violation close", err)
+			}
+			break
+		}
+	}
+	if _, err := sessions.ValidateToken(laptop); err == nil {
+		t.Fatal("logged-out token still valid")
+	}
+	if _, err := sessions.ValidateToken(phone); err != nil {
+		t.Fatalf("other session was revoked: %v", err)
+	}
+	_ = phoneConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, _, err := phoneConn.ReadMessage(); err != nil {
+		if netErr, ok := err.(interface{ Timeout() bool }); !ok || !netErr.Timeout() {
+			t.Fatalf("other session's socket closed: %v", err)
+		}
+	}
+	if _, _, err := dialWS(srv.URL, laptop); err == nil {
+		t.Fatal("revoked token opened a WebSocket")
 	}
 }

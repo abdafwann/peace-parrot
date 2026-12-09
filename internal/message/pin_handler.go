@@ -10,8 +10,8 @@ import (
 
 // PinHandler handles pin endpoints
 type PinHandler struct {
-	store       *Store
-	msgStore    *Store
+	store    *Store
+	msgStore *Store
 }
 
 // NewPinHandler creates a new pin handler
@@ -36,6 +36,9 @@ func (h *PinHandler) Pin(c echo.Context) error {
 	if msg.ChannelID != channelID {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message does not belong to this channel", nil)
 	}
+	if msg.DeletedAt != nil {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Cannot pin a deleted message", nil)
+	}
 
 	pinnedBy := auth.GetUserID(c)
 	if pinnedBy == "" {
@@ -52,6 +55,17 @@ func (h *PinHandler) Pin(c echo.Context) error {
 // Unpin handles DELETE /api/channels/:id/pins/:messageId
 func (h *PinHandler) Unpin(c echo.Context) error {
 	messageID := c.Param("messageId")
+
+	msg, err := h.store.GetMessageByID(messageID)
+	if err != nil {
+		if err == ErrMessageNotFound {
+			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
+		}
+		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to get message", nil)
+	}
+	if msg.ChannelID != c.Param("id") {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message does not belong to this channel", nil)
+	}
 
 	if err := h.store.UnpinMessage(messageID); err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to unpin message", nil)
@@ -71,17 +85,7 @@ func (h *PinHandler) ListPins(c echo.Context) error {
 
 	response := make([]MessageResponse, len(messages))
 	for i, msg := range messages {
-		response[i] = MessageResponse{
-			ID:        msg.ID,
-			ChannelID: msg.ChannelID,
-			AuthorID:  msg.AuthorID,
-			Content:   msg.Content,
-			CreatedAt: msg.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		}
-		if msg.EditedAt != nil {
-			edited := msg.EditedAt.Format("2006-01-02T15:04:05Z")
-			response[i].EditedAt = &edited
-		}
+		response[i] = toResponse(msg)
 	}
 
 	return c.JSON(http.StatusOK, response)

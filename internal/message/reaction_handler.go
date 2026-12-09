@@ -10,7 +10,13 @@ import (
 
 // ReactionHandler handles reaction endpoints
 type ReactionHandler struct {
-	store *Store
+	store  *Store
+	notify func(channelID, messageID string)
+}
+
+// SetReactionNotifier configures the callback for persisted reaction changes.
+func (h *ReactionHandler) SetReactionNotifier(notify func(channelID, messageID string)) {
+	h.notify = notify
 }
 
 // NewReactionHandler creates a new reaction handler
@@ -50,8 +56,19 @@ func (h *ReactionHandler) AddReaction(c echo.Context) error {
 		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
 	}
 
-	if err := h.store.AddReaction(messageID, userID, req.Emoji); err != nil {
+	msg, err := h.store.GetMessageByID(messageID)
+	if err != nil {
+		if err == ErrMessageNotFound {
+			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
+		}
+		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve message", nil)
+	}
+	changed, err := h.store.AddReaction(messageID, userID, req.Emoji)
+	if err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to add reaction", nil)
+	}
+	if changed && h.notify != nil {
+		h.notify(msg.ChannelID, msg.ID)
 	}
 
 	// Get updated reactions
@@ -82,11 +99,21 @@ func (h *ReactionHandler) RemoveReaction(c echo.Context) error {
 		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
 	}
 
+	msg, err := h.store.GetMessageByID(messageID)
+	if err != nil {
+		if err == ErrMessageNotFound {
+			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
+		}
+		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve message", nil)
+	}
 	if err := h.store.RemoveReaction(messageID, userID, emoji); err != nil {
 		if err == ErrReactionNotFound {
 			return middleware.WriteError(c, http.StatusNotFound, "REACTION_NOT_FOUND", "Reaction not found", nil)
 		}
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to remove reaction", nil)
+	}
+	if h.notify != nil {
+		h.notify(msg.ChannelID, msg.ID)
 	}
 
 	// Get updated reactions

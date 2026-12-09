@@ -3,6 +3,7 @@ package message
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,18 +21,45 @@ type Reaction struct {
 	CreatedAt time.Time
 }
 
-// AddReaction adds a reaction to a message
-func (s *Store) AddReaction(messageID, userID, emoji string) error {
-	// Check if reaction already exists
-	var exists bool
-	query := `SELECT EXISTS(SELECT 1 FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?)`
-	if err := s.db.QueryRow(query, messageID, userID, emoji).Scan(&exists); err != nil {
-		return err
-	}
-	if exists {
-		return nil // Already exists, no-op
-	}
+// ReactionSummary is the current viewer's view of a reaction group.
+type ReactionSummary struct {
+	Emoji   string `json:"emoji"`
+	Count   int    `json:"count"`
+	Reacted bool   `json:"reacted"`
+}
 
+// GetReactionSummaries retrieves reaction groups for a page in one query.
+func (s *Store) GetReactionSummaries(messageIDs []string, viewerID string) (map[string][]ReactionSummary, error) {
+	result := make(map[string][]ReactionSummary, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return result, nil
+	}
+	args := make([]interface{}, 0, len(messageIDs)+1)
+	args = append(args, viewerID)
+	for _, id := range messageIDs {
+		args = append(args, id)
+	}
+	query := `SELECT message_id, emoji, COUNT(*), MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END)
+		FROM reactions WHERE message_id IN (?` + strings.Repeat(",?", len(messageIDs)-1) + `)
+		GROUP BY message_id, emoji ORDER BY message_id, emoji`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var summary ReactionSummary
+		if err := rows.Scan(&id, &summary.Emoji, &summary.Count, &summary.Reacted); err != nil {
+			return nil, err
+		}
+		result[id] = append(result[id], summary)
+	}
+	return result, rows.Err()
+}
+
+// AddReaction adds a reaction to a message
+func (s *Store) AddReaction(messageID, userID, emoji string) (bool, error) {
 	reaction := &Reaction{
 		ID:        uuid.New().String(),
 		MessageID: messageID,
@@ -43,15 +71,20 @@ func (s *Store) AddReaction(messageID, userID, emoji string) error {
 	insertQuery := `
 		INSERT INTO reactions (id, message_id, user_id, emoji, created_at)
 		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(message_id, user_id, emoji) DO NOTHING
 	`
-	_, err := s.db.Exec(insertQuery,
+	result, err := s.db.Exec(insertQuery,
 		reaction.ID,
 		reaction.MessageID,
 		reaction.UserID,
 		reaction.Emoji,
 		reaction.CreatedAt,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
 // RemoveReaction removes a reaction from a message
@@ -122,8 +155,8 @@ func (s *Store) GetReactionsWithUsers(messageID string) ([]ReactionWithUsers, er
 	defer rows.Close()
 
 	type emojiGroup struct {
-		emoji   string
-		users   []UserInfo
+		emoji string
+		users []UserInfo
 	}
 
 	groups := make(map[string]*emojiGroup)
@@ -179,8 +212,8 @@ func (s *Store) PinMessage(messageID, pinnedBy string) error {
 	pin := &PinnedMessage{
 		ID:        uuid.New().String(),
 		MessageID: messageID,
-		PinnedBy: pinnedBy,
-		PinnedAt: time.Now(),
+		PinnedBy:  pinnedBy,
+		PinnedAt:  time.Now(),
 	}
 
 	insertQuery := `
@@ -217,7 +250,7 @@ func (s *Store) GetPinnedMessages(channelID string) ([]*Message, error) {
 		SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at, m.edited_at, m.deleted_at
 		FROM messages m
 		JOIN pinned_messages p ON m.id = p.message_id
-		WHERE m.channel_id = ?
+		WHERE m.channel_id = ? AND m.deleted_at IS NULL
 		ORDER BY p.pinned_at DESC
 	`
 

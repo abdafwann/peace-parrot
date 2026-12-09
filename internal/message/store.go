@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/abdafwann/peace-parrot/pkg/database"
@@ -149,18 +150,19 @@ func (s *Store) ListMessagesByChannel(channelID string, beforeID string, limit i
 			SELECT m.id, m.channel_id, m.author_id, COALESCE(u.display_name, u.username, 'User'), COALESCE(u.avatar_url, ''), m.content, COALESCE(m.attachments, '[]'), m.created_at, m.edited_at, m.deleted_at
 			FROM messages m
 			LEFT JOIN users u ON m.author_id = u.id
-			WHERE m.channel_id = ? AND m.id < ?
-			ORDER BY m.created_at DESC
+			WHERE m.channel_id = ?
+				AND (m.created_at, m.id) < (SELECT created_at, id FROM messages WHERE id = ? AND channel_id = ?)
+			ORDER BY m.created_at DESC, m.id DESC
 			LIMIT ?
 		`
-		args = []interface{}{channelID, beforeID, limit}
+		args = []interface{}{channelID, beforeID, channelID, limit}
 	} else {
 		query = `
 			SELECT m.id, m.channel_id, m.author_id, COALESCE(u.display_name, u.username, 'User'), COALESCE(u.avatar_url, ''), m.content, COALESCE(m.attachments, '[]'), m.created_at, m.edited_at, m.deleted_at
 			FROM messages m
 			LEFT JOIN users u ON m.author_id = u.id
 			WHERE m.channel_id = ?
-			ORDER BY m.created_at DESC
+			ORDER BY m.created_at DESC, m.id DESC
 			LIMIT ?
 		`
 		args = []interface{}{channelID, limit}
@@ -256,12 +258,13 @@ func (s *Store) SearchMessages(query string, limit int) ([]*Message, error) {
 	sqlQuery := `
 		SELECT id, channel_id, author_id, content, created_at, edited_at, deleted_at
 		FROM messages
-		WHERE content LIKE ? AND deleted_at IS NULL
+		WHERE content LIKE ? ESCAPE '\' AND deleted_at IS NULL
 		ORDER BY created_at DESC
 		LIMIT ?
 	`
 
-	rows, err := s.db.Query(sqlQuery, "%"+query+"%", limit)
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
+	rows, err := s.db.Query(sqlQuery, "%"+escaped+"%", limit)
 	if err != nil {
 		return nil, err
 	}

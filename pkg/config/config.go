@@ -1,29 +1,35 @@
 package config
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
-	"log"
+	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 // Config holds all application configuration
 type Config struct {
-	Server     ServerConfig
-	Database   DatabaseConfig
-	JWT        JWTConfig
-	Cloudinary CloudinaryConfig
+	Server   ServerConfig
+	Database DatabaseConfig
+	Session  SessionConfig
+	Voice    VoiceConfig
 }
 
 // ServerConfig holds HTTP server settings
 type ServerConfig struct {
-	Port           string
-	ReadTimeout    int // seconds
-	WriteTimeout   int // seconds
-	AllowedOrigins []string
+	Port string
+	// AdminSetupToken is required to register the first (admin) account.
+	// Empty means one is generated at startup and printed to the log.
+	AdminSetupToken string
+	ReadTimeout     int // seconds
+	WriteTimeout    int // seconds
+	AllowedOrigins  []string
+	// TrustedProxies lists the addresses (IPs or CIDRs) whose
+	// X-Forwarded-For header is believed. Empty trusts loopback and private
+	// networks; "none" trusts nobody (the server faces clients directly).
+	TrustedProxies []string
 }
 
 // DatabaseConfig holds database connection settings
@@ -32,17 +38,18 @@ type DatabaseConfig struct {
 	MigrationsDir string
 }
 
-// JWTConfig holds JWT settings
-type JWTConfig struct {
-	Secret string
-	Expiry int // days
+// VoiceConfig holds how clients reach voice media.
+type VoiceConfig struct {
+	UDPPort    int      // one UDP port for all SFU media; 0 = ephemeral ports
+	PublicIPs  []string // addresses advertised to clients (1:1 NAT, containers)
+	STUNURLs   []string
+	TURNURLs   []string
+	TURNSecret string // coturn static-auth-secret
 }
 
-// CloudinaryConfig holds Cloudinary settings
-type CloudinaryConfig struct {
-	CloudName string
-	APIKey    string
-	APISecret string
+// SessionConfig holds login session settings
+type SessionConfig struct {
+	TTLDays int
 }
 
 // loadDotEnv loads environment variables from a .env file if it exists
@@ -74,23 +81,6 @@ func loadDotEnv(filename string) {
 func Load() *Config {
 	loadDotEnv(".env")
 
-	jwtSecret := os.Getenv("JWT_SECRET")
-	// Prevent using well-known default secrets that compromise token integrity
-	if jwtSecret == "changeme-in-production" || jwtSecret == "changeme-in-production-use-strong-secret" {
-		jwtSecret = ""
-	}
-
-	// Generate a secure ephemeral secret in memory if none provided, ensuring tokens cannot be forged via static defaults
-	if jwtSecret == "" {
-		randomBytes := make([]byte, 32)
-		if _, err := rand.Read(randomBytes); err == nil {
-			jwtSecret = hex.EncodeToString(randomBytes)
-			log.Println("[config] WARNING: JWT_SECRET not configured. Generated ephemeral secret for this session.")
-		} else {
-			log.Println("[config] ERROR: could not generate an ephemeral JWT secret")
-		}
-	}
-
 	corsEnv := getEnv("CORS_ALLOWED_ORIGINS", "")
 	var allowedOrigins []string
 	if corsEnv != "" {
@@ -117,34 +107,49 @@ func Load() *Config {
 
 	return &Config{
 		Server: ServerConfig{
-			Port:           getEnv("SERVER_PORT", "8080"),
-			ReadTimeout:    getEnvInt("SERVER_READ_TIMEOUT", 30),
-			WriteTimeout:   getEnvInt("SERVER_WRITE_TIMEOUT", 30),
-			AllowedOrigins: allowedOrigins,
+			Port:            getEnv("SERVER_PORT", "8080"),
+			AdminSetupToken: os.Getenv("ADMIN_SETUP_TOKEN"),
+			ReadTimeout:     getEnvInt("SERVER_READ_TIMEOUT", 30),
+			WriteTimeout:    getEnvInt("SERVER_WRITE_TIMEOUT", 30),
+			AllowedOrigins:  allowedOrigins,
+			TrustedProxies:  getEnvList("TRUSTED_PROXIES"),
 		},
 		Database: DatabaseConfig{
 			Path:          getEnv("DB_PATH", "./peace-parrot.db"),
 			MigrationsDir: getEnv("MIGRATIONS_PATH", "./migrations"),
 		},
-		JWT: JWTConfig{
-			Secret: jwtSecret,
-			Expiry: getEnvInt("JWT_EXPIRY_DAYS", 7),
+		Voice: VoiceConfig{
+			UDPPort:    getEnvInt("VOICE_UDP_PORT", 0),
+			PublicIPs:  getEnvList("VOICE_PUBLIC_IPS"),
+			STUNURLs:   getEnvList("VOICE_STUN_URLS"),
+			TURNURLs:   getEnvList("TURN_URLS"),
+			TURNSecret: os.Getenv("TURN_SECRET"),
 		},
-		Cloudinary: CloudinaryConfig{
-			CloudName: getEnv("CLOUDINARY_CLOUD_NAME", ""),
-			APIKey:    getEnv("CLOUDINARY_API_KEY", ""),
-			APISecret: getEnv("CLOUDINARY_API_SECRET", ""),
+		Session: SessionConfig{
+			// JWT_EXPIRY_DAYS is the pre-session name of this setting.
+			TTLDays: getEnvInt("SESSION_TTL_DAYS", getEnvInt("JWT_EXPIRY_DAYS", 7)),
 		},
 	}
 }
 
+var setupTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+
 // Validate ensures runtime prerequisites are satisfied before server startup
 func (c *Config) Validate() error {
-	if len(c.JWT.Secret) < 16 {
-		return fmt.Errorf("JWT secret length must be at least 16 characters for cryptographic safety")
+	if c.Session.TTLDays < 1 || c.Session.TTLDays > 365 {
+		return fmt.Errorf("SESSION_TTL_DAYS must be between 1 and 365")
 	}
-	if c.JWT.Secret == "changeme-production-super-secret-key-64bytes" || c.JWT.Secret == "changeme-in-production" || c.JWT.Secret == "changeme-in-production-use-strong-secret" {
-		return fmt.Errorf("JWT secret must not use a known default value")
+	if t := c.Server.AdminSetupToken; t != "" && !setupTokenPattern.MatchString(t) {
+		return fmt.Errorf("ADMIN_SETUP_TOKEN must be 16-128 characters of letters, digits, '-' or '_'")
+	}
+	if _, err := ParseTrustedProxies(c.Server.TrustedProxies); err != nil {
+		return err
+	}
+	if c.Voice.UDPPort < 0 || c.Voice.UDPPort > 65535 {
+		return fmt.Errorf("VOICE_UDP_PORT must be between 0 and 65535")
+	}
+	if len(c.Voice.TURNURLs) > 0 && len(c.Voice.TURNSecret) < 16 {
+		return fmt.Errorf("TURN_URLS requires a TURN_SECRET of at least 16 characters")
 	}
 	return nil
 }
@@ -157,6 +162,17 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
+// getEnvList returns a comma-separated environment variable as a list.
+func getEnvList(key string) []string {
+	var out []string
+	for _, v := range strings.Split(os.Getenv(key), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // getEnvInt returns environment variable as int or default value
 func getEnvInt(key string, defaultValue int) int {
 	if value := os.Getenv(key); value != "" {
@@ -165,4 +181,37 @@ func getEnvInt(key string, defaultValue int) int {
 		}
 	}
 	return defaultValue
+}
+
+// ParseTrustedProxies turns TRUSTED_PROXIES entries into networks. A nil
+// result with no error means the default policy; an empty non-nil slice means
+// no proxy is trusted.
+func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	if len(entries) == 1 && strings.EqualFold(entries[0], "none") {
+		return []*net.IPNet{}, nil
+	}
+	nets := make([]*net.IPNet, 0, len(entries))
+	for _, entry := range entries {
+		if !strings.Contains(entry, "/") {
+			ip := net.ParseIP(entry)
+			if ip == nil {
+				return nil, fmt.Errorf("TRUSTED_PROXIES: %q is not an IP address or CIDR", entry)
+			}
+			bits := 128
+			if ip.To4() != nil {
+				ip, bits = ip.To4(), 32
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			continue
+		}
+		_, network, err := net.ParseCIDR(entry)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXIES: %q is not an IP address or CIDR", entry)
+		}
+		nets = append(nets, network)
+	}
+	return nets, nil
 }

@@ -1,25 +1,103 @@
 package message
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/abdafwann/peace-parrot/internal/auth"
+	"github.com/abdafwann/peace-parrot/internal/channel"
+	"github.com/abdafwann/peace-parrot/internal/upload"
 	"github.com/abdafwann/peace-parrot/internal/user"
 	"github.com/abdafwann/peace-parrot/pkg/middleware"
+	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 )
+
+const timeLayout = "2006-01-02T15:04:05.999999999Z07:00"
+
+// MaxAttachments is the most files one message may carry.
+const MaxAttachments = 10
+
+type uploadLookup interface {
+	OwnedFile(ownerID, url string) (*upload.File, error)
+}
 
 type userStore interface {
 	GetUserByID(id string) (*user.User, error)
 }
 
-// Handler handles message endpoints
+type channelStore interface {
+	GetChannelByID(id string) (*channel.Channel, error)
+}
+
+// Handler handles message endpoints. HTTP is the only path that creates,
+// edits, or deletes messages; each successful change is announced through the
+// notifiers so WebSocket clients stay in sync.
 type Handler struct {
-	store     *Store
-	userStore userStore
+	store         *Store
+	userStore     userStore
+	channels      channelStore
+	uploads       uploadLookup
+	notifyCreated func(*Message, string)
+	notifyEdited  func(*Message)
+	notifyDeleted func(channelID, messageID string)
+}
+
+// SetMessageNotifier configures notifications for newly created messages.
+func (h *Handler) SetMessageNotifier(notify func(*Message, string)) {
+	h.notifyCreated = notify
+}
+
+// SetEditNotifier configures notifications for edited messages.
+func (h *Handler) SetEditNotifier(notify func(*Message)) {
+	h.notifyEdited = notify
+}
+
+// SetDeleteNotifier configures notifications for deleted messages.
+func (h *Handler) SetDeleteNotifier(notify func(channelID, messageID string)) {
+	h.notifyDeleted = notify
+}
+
+// SetChannelChecker makes message creation verify the target text channel.
+func (h *Handler) SetChannelChecker(channels channelStore) {
+	h.channels = channels
+}
+
+// SetUploadLookup lets messages reference files the author uploaded.
+func (h *Handler) SetUploadLookup(uploads uploadLookup) {
+	h.uploads = uploads
+}
+
+// resolveAttachments replaces client-supplied attachment data with the
+// server's record of each upload. Only the author's own uploads are accepted.
+func (h *Handler) resolveAttachments(ownerID string, requested []Attachment) ([]Attachment, string) {
+	if len(requested) == 0 {
+		return []Attachment{}, ""
+	}
+	if len(requested) > MaxAttachments {
+		return nil, "A message can have at most 10 attachments"
+	}
+	if h.uploads == nil {
+		return nil, "Attachments are not available"
+	}
+	resolved := make([]Attachment, 0, len(requested))
+	seen := make(map[string]bool, len(requested))
+	for _, a := range requested {
+		f, err := h.uploads.OwnedFile(ownerID, a.URL)
+		if err != nil {
+			return nil, "Attachment not found"
+		}
+		if seen[f.ID] {
+			continue
+		}
+		seen[f.ID] = true
+		resolved = append(resolved, Attachment{ID: f.ID, URL: f.URL, Filename: f.Filename, Size: f.Size, Type: f.Kind, MimeType: f.MimeType})
+	}
+	return resolved, ""
 }
 
 // NewHandler creates a new message handler
@@ -31,20 +109,72 @@ func NewHandler(store *Store, userStore userStore) *Handler {
 type MessageRequest struct {
 	Content     string       `json:"content"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+	RequestID   string       `json:"requestId,omitempty"`
 }
 
 // MessageResponse represents message in API response
 type MessageResponse struct {
-	ID              string       `json:"id"`
-	ChannelID       string       `json:"channel_id"`
-	AuthorID        string       `json:"author_id"`
-	AuthorName      string       `json:"author_name,omitempty"`
-	AuthorAvatarURL string       `json:"author_avatar_url,omitempty"`
-	Content         string       `json:"content"`
-	Attachments     []Attachment `json:"attachments"`
-	CreatedAt       string       `json:"created_at"`
-	EditedAt        *string      `json:"edited_at,omitempty"`
-	DeletedAt       *string      `json:"deleted_at,omitempty"`
+	ID              string            `json:"id"`
+	RequestID       string            `json:"requestId,omitempty"`
+	ChannelID       string            `json:"channel_id"`
+	AuthorID        string            `json:"author_id"`
+	AuthorName      string            `json:"author_name,omitempty"`
+	AuthorAvatarURL string            `json:"author_avatar_url,omitempty"`
+	Content         string            `json:"content"`
+	Attachments     []Attachment      `json:"attachments"`
+	Reactions       []ReactionSummary `json:"reactions,omitempty"`
+	CreatedAt       string            `json:"created_at"`
+	EditedAt        *string           `json:"edited_at,omitempty"`
+	DeletedAt       *string           `json:"deleted_at,omitempty"`
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(timeLayout)
+}
+
+// toResponse converts a stored message. Deleted messages keep their identity
+// and timestamps but never expose their former content or attachments.
+func toResponse(msg *Message) MessageResponse {
+	resp := MessageResponse{
+		ID:              msg.ID,
+		ChannelID:       msg.ChannelID,
+		AuthorID:        msg.AuthorID,
+		AuthorName:      msg.AuthorName,
+		AuthorAvatarURL: msg.AuthorAvatarURL,
+		Content:         msg.Content,
+		Attachments:     msg.Attachments,
+		CreatedAt:       formatTime(msg.CreatedAt),
+	}
+	if resp.Attachments == nil {
+		resp.Attachments = []Attachment{}
+	}
+	if msg.EditedAt != nil {
+		edited := formatTime(*msg.EditedAt)
+		resp.EditedAt = &edited
+	}
+	if msg.DeletedAt != nil {
+		deleted := formatTime(*msg.DeletedAt)
+		resp.DeletedAt = &deleted
+		resp.Content = ""
+		resp.Attachments = []Attachment{}
+	}
+	return resp
+}
+
+func validateContent(content string) (string, string) {
+	content = trimAndValidate(content)
+	if utf8.RuneCountInString(content) > MaxMessageLength {
+		return "", "Message exceeds maximum length of 4000 characters"
+	}
+	return content, ""
+}
+
+func (h *Handler) isAdmin(userID string) bool {
+	if h.userStore == nil || userID == "" {
+		return false
+	}
+	u, err := h.userStore.GetUserByID(userID)
+	return err == nil && u != nil && strings.EqualFold(u.Role, "Admin")
 }
 
 // List handles GET /api/channels/:id/messages
@@ -64,31 +194,21 @@ func (h *Handler) List(c echo.Context) error {
 	if err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list messages", nil)
 	}
+	messageIDs := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		if msg.DeletedAt == nil {
+			messageIDs = append(messageIDs, msg.ID)
+		}
+	}
+	reactions, err := h.store.GetReactionSummaries(messageIDs, auth.GetUserID(c))
+	if err != nil {
+		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list reactions", nil)
+	}
 
 	response := make([]MessageResponse, len(messages))
 	for i, msg := range messages {
-		attachments := msg.Attachments
-		if attachments == nil {
-			attachments = []Attachment{}
-		}
-		response[i] = MessageResponse{
-			ID:              msg.ID,
-			ChannelID:       msg.ChannelID,
-			AuthorID:        msg.AuthorID,
-			AuthorName:      msg.AuthorName,
-			AuthorAvatarURL: msg.AuthorAvatarURL,
-			Content:         msg.Content,
-			Attachments:     attachments,
-			CreatedAt:       msg.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
-		}
-		if msg.EditedAt != nil {
-			edited := msg.EditedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
-			response[i].EditedAt = &edited
-		}
-		if msg.DeletedAt != nil {
-			deleted := msg.DeletedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
-			response[i].DeletedAt = &deleted
-		}
+		response[i] = toResponse(msg)
+		response[i].Reactions = reactions[msg.ID]
 	}
 
 	return c.JSON(http.StatusOK, response)
@@ -97,68 +217,83 @@ func (h *Handler) List(c echo.Context) error {
 // Create handles POST /api/channels/:id/messages
 func (h *Handler) Create(c echo.Context) error {
 	channelID := c.Param("id")
+	authorID := auth.GetUserID(c)
+	if authorID == "" {
+		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
+	}
 
 	var req MessageRequest
 	if err := c.Bind(&req); err != nil {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid request body", nil)
 	}
 
-	// Validate
-	req.Content = trimAndValidate(req.Content)
-	if req.Content == "" && len(req.Attachments) == 0 {
+	content, problem := validateContent(req.Content)
+	if problem != "" {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", problem, nil)
+	}
+	if content == "" && len(req.Attachments) == 0 {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message content or attachment is required", nil)
 	}
-	if len(req.Content) > MaxMessageLength {
-		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message exceeds maximum length of 4000 characters", nil)
+
+	if h.channels != nil {
+		ch, err := h.channels.GetChannelByID(channelID)
+		if errors.Is(err, channel.ErrChannelNotFound) {
+			return middleware.WriteError(c, http.StatusNotFound, "CHANNEL_NOT_FOUND", "Channel not found", nil)
+		}
+		if err != nil {
+			return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to read channel", nil)
+		}
+		if ch.Type != "text" {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Messages can only be sent to text channels", nil)
+		}
 	}
 
-	attachments := req.Attachments
-	if attachments == nil {
-		attachments = []Attachment{}
-	}
-
-	// Extract author ID from JWT middleware if present
-	var authorID string
-	if id, ok := c.Get("userId").(string); ok && id != "" {
-		authorID = id
-	} else if id, ok := c.Get("user_id").(string); ok && id != "" {
-		authorID = id
-	} else if id, ok := c.Get("userID").(string); ok && id != "" {
-		authorID = id
-	}
-	if authorID == "" {
-		authorID = "system"
+	attachments, problem := h.resolveAttachments(authorID, req.Attachments)
+	if problem != "" {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", problem, nil)
 	}
 
 	msg := &Message{
 		ChannelID:   channelID,
 		AuthorID:    authorID,
-		Content:     req.Content,
+		Content:     content,
 		Attachments: attachments,
 	}
 
-	if err := h.store.CreateMessage(msg); err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create message", nil)
+	created := true
+	if req.RequestID != "" {
+		if _, err := uuid.Parse(req.RequestID); err != nil || len(req.RequestID) != 36 {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid request ID", nil)
+		}
+		var err error
+		msg, created, err = h.store.CreateIdempotent(msg, req.RequestID)
+		if errors.Is(err, ErrMessageRequestConflict) {
+			return middleware.WriteError(c, http.StatusConflict, "REQUEST_CONFLICT", "Request ID already used", nil)
+		}
+		if err != nil {
+			return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create message", nil)
+		}
+	} else {
+		if err := h.store.CreateMessage(msg); err != nil {
+			return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create message", nil)
+		}
+		if saved, err := h.store.GetMessageByID(msg.ID); err == nil && saved != nil {
+			msg = saved
+		}
 	}
-
-	// Fetch created message with joined author details
-	if created, err := h.store.GetMessageByID(msg.ID); err == nil && created != nil {
-		msg = created
+	if created && h.notifyCreated != nil {
+		h.notifyCreated(msg, req.RequestID)
 	}
-
-	return c.JSON(http.StatusCreated, MessageResponse{
-		ID:              msg.ID,
-		ChannelID:       msg.ChannelID,
-		AuthorID:        msg.AuthorID,
-		AuthorName:      msg.AuthorName,
-		AuthorAvatarURL: msg.AuthorAvatarURL,
-		Content:         msg.Content,
-		Attachments:     attachments,
-		CreatedAt:       msg.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
-	})
+	status := http.StatusCreated
+	if !created {
+		status = http.StatusOK
+	}
+	resp := toResponse(msg)
+	resp.RequestID = req.RequestID
+	return c.JSON(status, resp)
 }
 
-// Update handles PATCH /api/messages/:id
+// Update handles PATCH /api/messages/:id. Only the author may edit a message.
 func (h *Handler) Update(c echo.Context) error {
 	id := c.Param("id")
 
@@ -167,92 +302,73 @@ func (h *Handler) Update(c echo.Context) error {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid request body", nil)
 	}
 
-	// Validate
-	req.Content = trimAndValidate(req.Content)
-	if req.Content == "" {
+	content, problem := validateContent(req.Content)
+	if problem != "" {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", problem, nil)
+	}
+	if content == "" {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message content is required", nil)
 	}
-	if len(req.Content) > MaxMessageLength {
-		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Message exceeds maximum length of 4000 characters", nil)
-	}
 
-	// Check ownership or admin status
 	existingMsg, err := h.store.GetMessageByID(id)
 	if err != nil {
-		if err == ErrMessageNotFound {
+		if errors.Is(err, ErrMessageNotFound) {
 			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
 		}
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve message", nil)
 	}
-
 	if existingMsg.DeletedAt != nil {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Cannot edit a deleted message", nil)
 	}
-
-	currentUserID := auth.GetUserID(c)
-	isAdmin := false
-	if h.userStore != nil && currentUserID != "" {
-		if u, err := h.userStore.GetUserByID(currentUserID); err == nil && u != nil {
-			isAdmin = strings.EqualFold(u.Role, "Admin")
-		}
-	}
-	if existingMsg.AuthorID != currentUserID && !isAdmin {
-		return middleware.WriteError(c, http.StatusForbidden, "FORBIDDEN", "You do not have permission to edit this message", nil)
+	if existingMsg.AuthorID != auth.GetUserID(c) {
+		return middleware.WriteError(c, http.StatusForbidden, "FORBIDDEN", "You can only edit your own messages", nil)
 	}
 
-	if err := h.store.UpdateMessage(id, req.Content); err != nil {
-		if err == ErrMessageNotFound {
+	if err := h.store.UpdateMessage(id, content); err != nil {
+		if errors.Is(err, ErrMessageNotFound) {
 			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
 		}
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update message", nil)
 	}
 
-	// Get updated message
 	msg, err := h.store.GetMessageByID(id)
 	if err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to get message", nil)
 	}
-
-	edited := msg.EditedAt.Format("2006-01-02T15:04:05Z")
-	return c.JSON(http.StatusOK, MessageResponse{
-		ID:        msg.ID,
-		ChannelID: msg.ChannelID,
-		AuthorID:  msg.AuthorID,
-		Content:   msg.Content,
-		CreatedAt: msg.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		EditedAt:  &edited,
-	})
+	if h.notifyEdited != nil {
+		h.notifyEdited(msg)
+	}
+	return c.JSON(http.StatusOK, toResponse(msg))
 }
 
-// Delete handles DELETE /api/messages/:id
+// Delete handles DELETE /api/messages/:id. The author or an admin may delete.
 func (h *Handler) Delete(c echo.Context) error {
 	id := c.Param("id")
 
-	// Check ownership or admin status
 	existingMsg, err := h.store.GetMessageByID(id)
 	if err != nil {
-		if err == ErrMessageNotFound {
+		if errors.Is(err, ErrMessageNotFound) {
 			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
 		}
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve message", nil)
 	}
 
 	currentUserID := auth.GetUserID(c)
-	isAdmin := false
-	if h.userStore != nil && currentUserID != "" {
-		if u, err := h.userStore.GetUserByID(currentUserID); err == nil && u != nil {
-			isAdmin = strings.EqualFold(u.Role, "Admin")
-		}
-	}
-	if existingMsg.AuthorID != currentUserID && !isAdmin {
+	if existingMsg.AuthorID != currentUserID && !h.isAdmin(currentUserID) {
 		return middleware.WriteError(c, http.StatusForbidden, "FORBIDDEN", "You do not have permission to delete this message", nil)
+	}
+	if existingMsg.DeletedAt != nil {
+		return c.NoContent(http.StatusNoContent)
 	}
 
 	if err := h.store.DeleteMessage(id); err != nil {
-		if err == ErrMessageNotFound {
+		if errors.Is(err, ErrMessageNotFound) {
 			return middleware.WriteError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found", nil)
 		}
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete message", nil)
+	}
+	if h.notifyDeleted != nil {
+		h.notifyDeleted(existingMsg.ChannelID, existingMsg.ID)
 	}
 
 	return c.NoContent(http.StatusNoContent)
@@ -260,7 +376,7 @@ func (h *Handler) Delete(c echo.Context) error {
 
 // Search handles GET /api/messages/search
 func (h *Handler) Search(c echo.Context) error {
-	query := c.QueryParam("q")
+	query := strings.TrimSpace(c.QueryParam("q"))
 	if query == "" {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Search query is required", nil)
 	}
@@ -272,123 +388,13 @@ func (h *Handler) Search(c echo.Context) error {
 
 	response := make([]MessageResponse, len(messages))
 	for i, msg := range messages {
-		response[i] = MessageResponse{
-			ID:        msg.ID,
-			ChannelID: msg.ChannelID,
-			AuthorID:  msg.AuthorID,
-			Content:   msg.Content,
-			CreatedAt: msg.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		}
+		response[i] = toResponse(msg)
 	}
 
 	return c.JSON(http.StatusOK, response)
 }
 
-// trimAndValidate trims whitespace and validates content
+// trimAndValidate trims surrounding whitespace while preserving UTF-8 content.
 func trimAndValidate(content string) string {
-	trimmed := ""
-	for i := 0; i < len(content); i++ {
-		if content[i] != ' ' || len(trimmed) > 0 {
-			trimmed += string(content[i])
-		}
-	}
-	// Trim leading/trailing whitespace
-	for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\n' || trimmed[0] == '\r') {
-		trimmed = trimmed[1:]
-	}
-	for len(trimmed) > 0 && (trimmed[len(trimmed)-1] == ' ' || trimmed[len(trimmed)-1] == '\t' || trimmed[len(trimmed)-1] == '\n' || trimmed[len(trimmed)-1] == '\r') {
-		trimmed = trimmed[:len(trimmed)-1]
-	}
-	return trimmed
-}
-
-// CreateMessage creates a message (used by WebSocket handler)
-func (h *Handler) CreateMessage(channelID, authorID, content string) (*Message, error) {
-	return h.CreateMessageWithAttachments(channelID, authorID, content, nil)
-}
-
-// CreateMessageWithAttachments creates a message with attachments for WebSocket/service handlers
-func (h *Handler) CreateMessageWithAttachments(channelID, authorID, content string, attachments []Attachment) (*Message, error) {
-	// Validate
-	content = trimAndValidate(content)
-	if content == "" && len(attachments) == 0 {
-		return nil, fmt.Errorf("message content or attachment is required")
-	}
-	if len(content) > MaxMessageLength {
-		return nil, fmt.Errorf("message exceeds maximum length of %d characters", MaxMessageLength)
-	}
-
-	if attachments == nil {
-		attachments = []Attachment{}
-	}
-
-	msg := &Message{
-		ChannelID:   channelID,
-		AuthorID:    authorID,
-		Content:     content,
-		Attachments: attachments,
-	}
-
-	if err := h.store.CreateMessage(msg); err != nil {
-		return nil, err
-	}
-
-	// Fetch created message with joined user data (display name and avatar URL)
-	if created, err := h.store.GetMessageByID(msg.ID); err == nil && created != nil {
-		return created, nil
-	}
-
-	return msg, nil
-}
-
-// EditMessage edits a message (used by WebSocket handler)
-// Returns nil, nil if message not found or not authorized (for silent ignore)
-func (h *Handler) EditMessage(messageID, authorID, content string) (*Message, error) {
-	content = trimAndValidate(content)
-	if content == "" {
-		return nil, fmt.Errorf("message content is required")
-	}
-	if len(content) > MaxMessageLength {
-		return nil, fmt.Errorf("message exceeds maximum length of %d characters", MaxMessageLength)
-	}
-
-	// Check ownership
-	existing, err := h.store.GetMessageByID(messageID)
-	if err != nil {
-		if err == ErrMessageNotFound {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if existing.AuthorID != authorID {
-		return nil, ErrNotAuthorized
-	}
-
-	if err := h.store.UpdateMessage(messageID, content); err != nil {
-		return nil, err
-	}
-
-	return h.store.GetMessageByID(messageID)
-}
-
-// DeleteMessage deletes a message (used by WebSocket handler)
-// Returns nil, nil if message not found or not authorized (for silent ignore)
-func (h *Handler) DeleteMessage(messageID, authorID string) (*Message, error) {
-	// Check ownership
-	existing, err := h.store.GetMessageByID(messageID)
-	if err != nil {
-		if err == ErrMessageNotFound {
-			return nil, nil
-		}
-		return nil, nil
-	}
-	if existing.AuthorID != authorID {
-		return nil, ErrNotAuthorized
-	}
-
-	if err := h.store.DeleteMessage(messageID); err != nil {
-		return nil, err
-	}
-
-	return existing, nil
+	return strings.Trim(content, " \t\n\r")
 }

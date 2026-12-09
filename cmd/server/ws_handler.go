@@ -2,15 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/abdafwann/peace-parrot/internal/auth"
-	"github.com/abdafwann/peace-parrot/internal/message"
 	"github.com/abdafwann/peace-parrot/internal/voice"
 	"github.com/abdafwann/peace-parrot/internal/websocket"
 	"github.com/google/uuid"
@@ -20,15 +21,19 @@ import (
 
 // WebSocketHandler handles WebSocket connections
 type WebSocketHandler struct {
-	hub            *websocket.Hub
-	voiceHandler   *voice.Handler
-	messageHandler *message.Handler
-	jwtMgr         *auth.JWTManager
+	hub          *websocket.Hub
+	voiceHandler *voice.Handler
+	sessions     *auth.SessionManager
+	// sessionRecheck is how often an open WebSocket re-checks its session.
+	// The check renews the session, and catches expiry and revocations made
+	// outside this process (such as the reset-password command).
+	sessionRecheck time.Duration
 	bans           auth.BanChecker
 	upgrader       gws.Upgrader
 	voiceMu        sync.Mutex
 	voiceOwners    map[string]string
 	signalOwners   sync.Map // user ID -> owning connection ID
+	soundboard     *soundboardPlayer
 }
 
 func (h *WebSocketHandler) sendVoiceSignal(userID, eventType string, payload interface{}) {
@@ -38,7 +43,7 @@ func (h *WebSocketHandler) sendVoiceSignal(userID, eventType string, payload int
 }
 
 // NewWebSocketHandler creates a new WebSocket handler
-func NewWebSocketHandler(hub *websocket.Hub, voiceHandler *voice.Handler, messageHandler *message.Handler, jwtMgr *auth.JWTManager, allowedOrigins []string, bans auth.BanChecker) *WebSocketHandler {
+func NewWebSocketHandler(hub *websocket.Hub, voiceHandler *voice.Handler, sessions *auth.SessionManager, allowedOrigins []string, bans auth.BanChecker) *WebSocketHandler {
 	allowAll := false
 	for _, o := range allowedOrigins {
 		if o == "*" {
@@ -70,35 +75,33 @@ func NewWebSocketHandler(hub *websocket.Hub, voiceHandler *voice.Handler, messag
 	return &WebSocketHandler{
 		hub:            hub,
 		voiceHandler:   voiceHandler,
-		messageHandler: messageHandler,
-		jwtMgr:         jwtMgr,
+		sessions:       sessions,
+		sessionRecheck: time.Minute,
 		bans:           bans,
 		voiceOwners:    make(map[string]string),
 		upgrader:       u,
 	}
 }
 
+// wsAuthSubprotocol is the subprotocol name that precedes the token.
+const wsAuthSubprotocol = "roompeak-auth"
+
 // HandleWebSocket handles incoming WebSocket connections
 func (h *WebSocketHandler) HandleWebSocket(c echo.Context) error {
-	token := c.QueryParam("token")
-	var subprotocol string
-
-	if token == "" {
-		protocols := c.Request().Header.Get("Sec-WebSocket-Protocol")
-		if protocols != "" {
-			parts := strings.Split(protocols, ",")
-			if len(parts) >= 2 {
-				subprotocol = strings.TrimSpace(parts[0])
-				token = strings.TrimSpace(parts[1])
-			} else if len(parts) == 1 {
-				token = strings.TrimSpace(parts[0])
-			}
+	// Browsers cannot set headers on a WebSocket, so the token travels as the
+	// second subprotocol: new WebSocket(url, ["roompeak-auth", token]). Other
+	// clients may use an Authorization header. Query-string tokens are not
+	// accepted because URLs end up in proxy and access logs.
+	var token, subprotocol string
+	if protocols := c.Request().Header.Get("Sec-WebSocket-Protocol"); protocols != "" {
+		parts := strings.Split(protocols, ",")
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) == wsAuthSubprotocol {
+			subprotocol = wsAuthSubprotocol
+			token = strings.TrimSpace(parts[1])
 		}
 	}
-
 	if token == "" {
-		authHeader := c.Request().Header.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
+		if authHeader := c.Request().Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
 			token = strings.TrimPrefix(authHeader, "Bearer ")
 		}
 	}
@@ -107,8 +110,7 @@ func (h *WebSocketHandler) HandleWebSocket(c echo.Context) error {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "token required"})
 	}
 
-	// Validate JWT token
-	claims, err := h.jwtMgr.ValidateToken(token)
+	claims, err := h.sessions.ValidateToken(token)
 	if err != nil {
 		log.Printf("WebSocket: Invalid token: %v", err)
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "invalid token"})
@@ -117,9 +119,6 @@ func (h *WebSocketHandler) HandleWebSocket(c echo.Context) error {
 	userID := claims.UserID
 	if userID == "" {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "invalid token: no user ID"})
-	}
-	if claims.ExpiresAt == nil {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "token expiry required"})
 	}
 	if h.bans == nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to check account status"})
@@ -145,23 +144,26 @@ func (h *WebSocketHandler) HandleWebSocket(c echo.Context) error {
 	}
 
 	// Create client
-	client := &websocket.Client{
-		ID:       generateClientID(),
-		UserID:   userID,
-		Username: claims.Username,
-		Conn:     conn,
-		Channels: make(map[string]bool),
-	}
+	client := websocket.NewClient(generateClientID(), userID, claims.Username, conn)
+	client.SessionID = claims.SessionID
+	client.PrepareRead()
 
 	// Register client with hub
 	h.hub.Register(client)
-	// A ban may have been recorded between the initial check and registration.
+	// A ban or logout may have happened between the initial checks and
+	// registration, before DisconnectUser/DisconnectSession could see us.
 	banned, err = h.bans.IsUserBanned(userID)
 	if err != nil || banned {
-		_ = conn.Close()
+		client.Close(gws.ClosePolicyViolation, "account banned")
 		h.hub.Unregister(client)
 		return nil
 	}
+	if _, err := h.sessions.ValidateToken(token); err != nil {
+		client.Close(gws.ClosePolicyViolation, "session ended")
+		h.hub.Unregister(client)
+		return nil
+	}
+	go client.WritePump()
 	h.hub.Activate(client)
 	log.Printf("WebSocket: User %s (%s) connected", userID, claims.Username)
 
@@ -172,11 +174,11 @@ func (h *WebSocketHandler) HandleWebSocket(c echo.Context) error {
 
 	// Start goroutine to read messages
 	go func() {
-		timer := time.AfterFunc(time.Until(claims.ExpiresAt.Time), func() {
-			_ = conn.WriteControl(gws.CloseMessage, gws.FormatCloseMessage(gws.ClosePolicyViolation, "session expired"), time.Now().Add(time.Second))
-			_ = conn.Close()
-		})
-		defer timer.Stop()
+		// The session is re-checked periodically (which also renews it), so
+		// the socket closes on expiry or revocation from anywhere.
+		stop := make(chan struct{})
+		defer close(stop)
+		go h.watchSession(client, token, stop)
 		h.readPump(client)
 	}()
 
@@ -195,7 +197,7 @@ func (h *WebSocketHandler) readPump(client *websocket.Client) {
 			h.voiceHandler.RemoveUser(client.UserID)
 		}
 		h.voiceMu.Unlock()
-		client.Conn.Close()
+		client.Close(gws.CloseNormalClosure, "")
 		log.Printf("WebSocket: User %s disconnected", client.UserID)
 	}()
 
@@ -216,8 +218,20 @@ func (h *WebSocketHandler) readPump(client *websocket.Client) {
 		}
 
 		// Route message to handler
-		h.handleMessage(client, &msg)
+		h.safeHandleMessage(client, &msg)
 	}
+}
+
+// safeHandleMessage keeps a panic in one event handler from terminating the
+// whole server process. HTTP panics are handled by middleware; WebSocket
+// handlers run on their own goroutines and need their own recovery.
+func (h *WebSocketHandler) safeHandleMessage(client *websocket.Client, msg *websocket.Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("PANIC in WebSocket handler type=%s user=%s: %v\n%s", msg.Type, client.UserID, r, debug.Stack())
+		}
+	}()
+	h.handleMessage(client, msg)
 }
 
 // handleMessage routes messages to appropriate handlers
@@ -238,57 +252,6 @@ func (h *WebSocketHandler) handleMessage(client *websocket.Client, msg *websocke
 		result := h.handleChannelJoin(client, msg.Payload, msg.ChannelID)
 		if result != nil {
 			log.Printf("[WS] Subscribed client to channel: %s", result.ChannelID)
-		}
-
-	case "message":
-		result, err := h.handleMessageCreate(client, msg.Payload, msg.ChannelID)
-		if err != nil {
-			log.Printf("Message create error: %v", err)
-			return
-		}
-		// Broadcast to channel
-		h.hub.BroadcastToChannel(result.ChannelID, "message", result)
-
-	case "message_edit":
-		result, err := h.handleMessageEdit(client.UserID, msg.Payload, msg.ChannelID)
-		if err != nil {
-			log.Printf("Message edit error: %v", err)
-			return
-		}
-		// Broadcast to channel
-		if result != nil {
-			h.hub.BroadcastToChannel(result.ChannelID, "message_edit", result)
-		}
-
-	case "message_delete":
-		result, err := h.handleMessageDelete(client.UserID, msg.Payload, msg.ChannelID)
-		if err != nil {
-			log.Printf("Message delete error: %v", err)
-			return
-		}
-		// Broadcast to channel
-		if result != nil {
-			h.hub.BroadcastToChannel(result.ChannelID, "message_delete", result)
-		}
-
-	case "reaction_add":
-		result, err := h.handleReactionAdd(client.UserID, msg.Payload)
-		if err != nil {
-			log.Printf("Reaction add error: %v", err)
-			return
-		}
-		if result != nil {
-			h.hub.BroadcastToChannel(result.ChannelID, "reaction_add", result)
-		}
-
-	case "reaction_remove":
-		result, err := h.handleReactionRemove(client.UserID, msg.Payload)
-		if err != nil {
-			log.Printf("Reaction remove error: %v", err)
-			return
-		}
-		if result != nil {
-			h.hub.BroadcastToChannel(result.ChannelID, "reaction_remove", result)
 		}
 
 	case "voice_join":
@@ -353,16 +316,7 @@ func (h *WebSocketHandler) handleMessage(client *websocket.Client, msg *websocke
 		}
 
 	case "soundboard_play":
-		var payload map[string]interface{}
-		_ = json.Unmarshal(msg.Payload, &payload)
-		h.hub.BroadcastAll("soundboard_play", map[string]interface{}{
-			"soundId":   payload["soundId"],
-			"soundName": payload["soundName"],
-			"soundUrl":  payload["soundUrl"],
-			"channelId": payload["channelId"],
-			"userId":    client.UserID,
-			"username":  client.Username,
-		})
+		h.handleSoundboardPlay(client, msg.Payload, msg.ChannelID)
 
 	case "webrtc_ice":
 		err := h.voiceHandler.HandleWebRTCICE(client.UserID, msg.Payload)
@@ -392,70 +346,12 @@ func (h *WebSocketHandler) handleMessage(client *websocket.Client, msg *websocke
 	log.Printf("[WS] Message processed, type=%s channel=%s", msg.Type, msg.ChannelID)
 }
 
-// Message payloads
-type MessagePayload struct {
-	ChannelID   string               `json:"channelId"`
-	Content     string               `json:"content"`
-	Attachments []message.Attachment `json:"attachments,omitempty"`
-}
-
-type MessageResponse struct {
-	ChannelID       string               `json:"channelId"`
-	ID              string               `json:"id"`
-	AuthorID        string               `json:"authorId"`
-	AuthorName      string               `json:"authorName,omitempty"`
-	AuthorAvatarURL string               `json:"authorAvatarUrl,omitempty"`
-	Content         string               `json:"content"`
-	Attachments     []message.Attachment `json:"attachments"`
-	CreatedAt       string               `json:"createdAt"`
-}
-
-type MessageEditPayload struct {
-	MessageID string `json:"messageId"`
-	Content   string `json:"content"`
-}
-
-type MessageEditResponse struct {
-	ChannelID string `json:"channelId"`
-	MessageID string `json:"messageId"`
-	Content   string `json:"content"`
-}
-
-type MessageDeletePayload struct {
-	MessageID string `json:"messageId"`
-	ChannelID string `json:"channelId"`
-}
-
-type MessageDeleteResponse struct {
-	ChannelID string `json:"channelId"`
-	MessageID string `json:"messageId"`
-}
-
 type ChannelJoinPayload struct {
 	ChannelID string `json:"channelId"`
 }
 
 type ChannelJoinResponse struct {
 	ChannelID string `json:"channelId"`
-}
-
-type ReactionPayload struct {
-	MessageID string `json:"messageId"`
-	Emoji     string `json:"emoji"`
-	ChannelID string `json:"channelId"`
-}
-
-type ReactionResponse struct {
-	ChannelID string    `json:"channelId"`
-	MessageID string    `json:"messageId"`
-	Emoji     string    `json:"emoji"`
-	User      *UserInfo `json:"user,omitempty"`
-	UserID    string    `json:"userId,omitempty"`
-}
-
-type UserInfo struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
 }
 
 type TypingPayload struct {
@@ -466,173 +362,6 @@ type TypingResponse struct {
 	ChannelID string `json:"channelId"`
 	UserID    string `json:"userId"`
 	Username  string `json:"username"`
-}
-
-// handleMessageCreate creates a message and returns broadcast payload
-func (h *WebSocketHandler) handleMessageCreate(client *websocket.Client, payload json.RawMessage, channelIDFromMsg string) (*MessageResponse, error) {
-	var msgPayload MessagePayload
-	if err := json.Unmarshal(payload, &msgPayload); err != nil {
-		log.Printf("[WS] Message create: failed to unmarshal payload: %v", err)
-		return nil, err
-	}
-
-	if msgPayload.ChannelID == "" {
-		msgPayload.ChannelID = channelIDFromMsg
-	}
-
-	if msgPayload.ChannelID == "" {
-		return nil, fmt.Errorf("channelId is required")
-	}
-	if msgPayload.Content == "" && len(msgPayload.Attachments) == 0 {
-		return nil, fmt.Errorf("content or attachment is required")
-	}
-
-	log.Printf("[WS] Creating message: user=%s channel=%s attachments=%d", client.UserID, msgPayload.ChannelID, len(msgPayload.Attachments))
-
-	// Create message via message handler
-	msg, err := h.messageHandler.CreateMessageWithAttachments(msgPayload.ChannelID, client.UserID, msgPayload.Content, msgPayload.Attachments)
-	if err != nil {
-		log.Printf("[WS] Message create: store error: %v", err)
-		return nil, err
-	}
-
-	authorName := msg.AuthorName
-	if authorName == "" {
-		authorName = client.Username
-	}
-	if authorName == "" {
-		authorName = "User"
-	}
-
-	attachments := msg.Attachments
-	if attachments == nil {
-		attachments = []message.Attachment{}
-	}
-
-	return &MessageResponse{
-		ChannelID:       msg.ChannelID,
-		ID:              msg.ID,
-		AuthorID:        msg.AuthorID,
-		AuthorName:      authorName,
-		AuthorAvatarURL: msg.AuthorAvatarURL,
-		Content:         msg.Content,
-		Attachments:     attachments,
-		CreatedAt:       msg.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
-	}, nil
-}
-
-// handleMessageEdit edits a message and returns broadcast payload
-func (h *WebSocketHandler) handleMessageEdit(userID string, payload json.RawMessage, channelIDFromMsg string) (*MessageEditResponse, error) {
-	var msgPayload MessageEditPayload
-	if err := json.Unmarshal(payload, &msgPayload); err != nil {
-		return nil, err
-	}
-
-	if msgPayload.MessageID == "" {
-		return nil, fmt.Errorf("messageId is required")
-	}
-
-	msg, err := h.messageHandler.EditMessage(msgPayload.MessageID, userID, msgPayload.Content)
-	if err != nil {
-		if err == message.ErrMessageNotFound || err == message.ErrNotAuthorized {
-			return nil, nil // Silently ignore
-		}
-		return nil, err
-	}
-	if msg == nil {
-		return nil, nil
-	}
-
-	channelID := msg.ChannelID
-	if channelID == "" {
-		channelID = channelIDFromMsg
-	}
-
-	return &MessageEditResponse{
-		ChannelID: channelID,
-		MessageID: msg.ID,
-		Content:   msg.Content,
-	}, nil
-}
-
-// handleMessageDelete deletes a message and returns broadcast payload
-func (h *WebSocketHandler) handleMessageDelete(userID string, payload json.RawMessage, channelIDFromMsg string) (*MessageDeleteResponse, error) {
-	var msgPayload MessageDeletePayload
-	if err := json.Unmarshal(payload, &msgPayload); err != nil {
-		return nil, err
-	}
-
-	if msgPayload.MessageID == "" {
-		return nil, fmt.Errorf("messageId is required")
-	}
-
-	msg, err := h.messageHandler.DeleteMessage(msgPayload.MessageID, userID)
-	if err != nil {
-		if err == message.ErrMessageNotFound || err == message.ErrNotAuthorized {
-			return nil, nil // Silently ignore
-		}
-		return nil, err
-	}
-	if msg == nil {
-		return nil, nil
-	}
-
-	channelID := msg.ChannelID
-	if channelID == "" {
-		channelID = msgPayload.ChannelID
-	}
-	if channelID == "" {
-		channelID = channelIDFromMsg
-	}
-
-	return &MessageDeleteResponse{
-		ChannelID: channelID,
-		MessageID: msg.ID,
-	}, nil
-}
-
-// handleReactionAdd adds a reaction and returns broadcast payload
-func (h *WebSocketHandler) handleReactionAdd(userID string, payload json.RawMessage) (*ReactionResponse, error) {
-	var reactPayload ReactionPayload
-	if err := json.Unmarshal(payload, &reactPayload); err != nil {
-		return nil, err
-	}
-
-	if reactPayload.MessageID == "" || reactPayload.Emoji == "" {
-		return nil, nil
-	}
-
-	// Get username for broadcast
-	username := "User"
-
-	return &ReactionResponse{
-		ChannelID: reactPayload.ChannelID,
-		MessageID: reactPayload.MessageID,
-		Emoji:     reactPayload.Emoji,
-		User: &UserInfo{
-			ID:       userID,
-			Username: username,
-		},
-	}, nil
-}
-
-// handleReactionRemove removes a reaction and returns broadcast payload
-func (h *WebSocketHandler) handleReactionRemove(userID string, payload json.RawMessage) (*ReactionResponse, error) {
-	var reactPayload ReactionPayload
-	if err := json.Unmarshal(payload, &reactPayload); err != nil {
-		return nil, err
-	}
-
-	if reactPayload.MessageID == "" || reactPayload.Emoji == "" {
-		return nil, nil
-	}
-
-	return &ReactionResponse{
-		ChannelID: reactPayload.ChannelID,
-		MessageID: reactPayload.MessageID,
-		Emoji:     reactPayload.Emoji,
-		UserID:    userID,
-	}, nil
 }
 
 // handleChannelJoin subscribes client to a channel for broadcasts
@@ -690,4 +419,21 @@ func (h *WebSocketHandler) handleTyping(client *websocket.Client, payload json.R
 // generateClientID generates a unique client ID
 func generateClientID() string {
 	return fmt.Sprintf("client-%s", uuid.New().String())
+}
+
+func (h *WebSocketHandler) watchSession(client *websocket.Client, token string, stop <-chan struct{}) {
+	ticker := time.NewTicker(h.sessionRecheck)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_, err := h.sessions.ValidateToken(token)
+			if errors.Is(err, auth.ErrTokenInvalid) || errors.Is(err, auth.ErrTokenExpired) {
+				client.Close(gws.ClosePolicyViolation, "session ended")
+				return
+			}
+		}
+	}
 }

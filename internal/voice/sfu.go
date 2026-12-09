@@ -15,6 +15,8 @@ type SFUEngine struct {
 	rooms      map[string]*SFURoom
 	mu         sync.RWMutex
 	webrtcAPI  *webrtc.API
+	iceServers []webrtc.ICEServer
+	udpMux     io.Closer
 	canForward func(string) bool
 }
 
@@ -25,6 +27,7 @@ type SFURoom struct {
 	tracks     map[string]*webrtc.TrackLocalStaticRTP // key: publisher userID
 	sendToUser BroadcastFunc
 	webrtcAPI  *webrtc.API
+	iceServers []webrtc.ICEServer
 	canForward func(string) bool
 	mu         sync.RWMutex
 }
@@ -46,20 +49,34 @@ type Peer struct {
 	mu              sync.Mutex
 }
 
-// NewSFUEngine creates a new SFU engine instance
+// NewSFUEngine creates an SFU engine with the default (LAN) network setup.
 func NewSFUEngine() *SFUEngine {
-	// Create a MediaEngine and register standard Opus audio codec
-	mediaEngine := &webrtc.MediaEngine{}
-	if err := mediaEngine.RegisterDefaultCodecs(); err != nil {
-		log.Printf("[SFU] Error registering default codecs: %v", err)
+	api, iceServers, _, err := newWebRTCAPI(NetworkConfig{STUNURLs: DefaultSTUNURLs})
+	if err != nil {
+		log.Printf("[SFU] Error creating WebRTC API: %v", err)
+		api = webrtc.NewAPI()
 	}
-
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine))
-
 	return &SFUEngine{
-		rooms:     make(map[string]*SFURoom),
-		webrtcAPI: api,
+		rooms:      make(map[string]*SFURoom),
+		webrtcAPI:  api,
+		iceServers: iceServers,
 	}
+}
+
+// Configure applies a network setup. Call it at startup, before any room
+// exists; existing rooms keep the previous setup.
+func (e *SFUEngine) Configure(cfg NetworkConfig) error {
+	api, iceServers, udpMux, err := newWebRTCAPI(cfg)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.udpMux != nil {
+		_ = e.udpMux.Close()
+	}
+	e.webrtcAPI, e.iceServers, e.udpMux = api, iceServers, udpMux
+	return nil
 }
 
 // GetOrCreateRoom retrieves or creates a room for a channel
@@ -75,6 +92,7 @@ func (e *SFUEngine) GetOrCreateRoom(channelID string, broadcast BroadcastFunc) *
 			tracks:     make(map[string]*webrtc.TrackLocalStaticRTP),
 			sendToUser: broadcast,
 			webrtcAPI:  e.webrtcAPI,
+			iceServers: e.iceServers,
 			canForward: e.canForward,
 		}
 		e.rooms[channelID] = room
@@ -110,16 +128,7 @@ func (r *SFURoom) HandleOffer(userID string, sdp string) (*webrtc.SessionDescrip
 	// Get or create peer
 	peer, exists := r.peers[userID]
 	if !exists || peer.pc == nil || peer.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
-		config := webrtc.Configuration{
-			ICEServers: []webrtc.ICEServer{
-				{
-					URLs: []string{
-						"stun:stun.l.google.com:19302",
-						"stun:stun1.l.google.com:19302",
-					},
-				},
-			},
-		}
+		config := webrtc.Configuration{ICEServers: r.iceServers}
 
 		pc, err := r.webrtcAPI.NewPeerConnection(config)
 		if err != nil {

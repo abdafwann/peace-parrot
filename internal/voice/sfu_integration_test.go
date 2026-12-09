@@ -1,7 +1,6 @@
 package voice
 
 import (
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,15 +94,19 @@ func TestSFUForwardsAudioOnlyWhileUnmuted(t *testing.T) {
 		return pc
 	}
 	_ = connect("publisher", true)
-	write := func(seq uint16) {
+	var sequence uint16
+	write := func() uint16 {
+		sequence++
+		seq := sequence
 		err := track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 960, SSRC: 1234}, Payload: []byte{0xf8, 0xff, 0xfe}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		return seq
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		write(1)
+		write()
 		room.mu.RLock()
 		_, ok := room.tracks["publisher"]
 		room.mu.RUnlock()
@@ -116,8 +119,9 @@ func TestSFUForwardsAudioOnlyWhileUnmuted(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = connect("listener", false)
-	waitFor := func(seq uint16) {
+	waitFor := func() {
 		t.Helper()
+		first := sequence + 1
 		deadline := time.NewTimer(5 * time.Second)
 		defer deadline.Stop()
 		ticker := time.NewTicker(20 * time.Millisecond)
@@ -125,27 +129,31 @@ func TestSFUForwardsAudioOnlyWhileUnmuted(t *testing.T) {
 		for {
 			select {
 			case <-ticker.C:
-				write(seq)
+				write()
 			case got := <-received:
-				if got == seq {
+				if got >= first {
 					return
 				}
 			case <-deadline.C:
-				t.Fatal(fmt.Sprintf("packet %d not received", seq))
+				t.Fatalf("no packet from sequence %d onwards received", first)
 			}
 		}
 	}
-	waitFor(10)
+	waitFor()
 	status.muted.Store(true)
+	mutedFirst := sequence + 1
 	for i := 0; i < 10; i++ {
-		write(20)
+		write()
 		time.Sleep(20 * time.Millisecond)
 	}
+	mutedLast := sequence
+	// Allow in-flight packets to arrive before checking the muted range.
+	time.Sleep(200 * time.Millisecond)
 	for len(received) > 0 {
-		if got := <-received; got == 20 {
-			t.Fatal("muted audio was forwarded")
+		if got := <-received; got >= mutedFirst && got <= mutedLast {
+			t.Fatalf("muted audio packet %d was forwarded", got)
 		}
 	}
 	status.muted.Store(false)
-	waitFor(30)
+	waitFor()
 }

@@ -1,20 +1,27 @@
 package user
 
 import (
-	"fmt"
-	"io"
 	"net/http"
+	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/abdafwann/peace-parrot/internal/upload"
-	"github.com/abdafwann/peace-parrot/pkg/cloudinary"
 	"github.com/abdafwann/peace-parrot/pkg/middleware"
 	"github.com/labstack/echo/v4"
 )
 
 const (
-	MaxAvatarSizeBytes = 10 * 1024 * 1024 // 10MB max avatar upload
-	MaxBannerSizeBytes = 10 * 1024 * 1024 // 10MB max banner upload (images & animated GIFs)
+	MaxDisplayNameLength = 32
+	MaxBioLength         = 190
 )
+
+// profileGradient matches the preset CSS gradients the client offers.
+var profileGradient = regexp.MustCompile(`^linear-gradient\(\d{1,3}deg(, #[0-9a-fA-F]{3,8}){2,4}\)$`)
+
+type uploadLookup interface {
+	OwnedFile(ownerID, url string) (*upload.File, error)
+}
 
 // UserResponse represents public user information
 type UserResponse struct {
@@ -30,7 +37,7 @@ type UserResponse struct {
 // Handler handles user HTTP requests
 type Handler struct {
 	store               *Store
-	cld                 *cloudinary.Client
+	uploads             uploadLookup
 	notifyProfileUpdate func(UserResponse)
 	notifyBlocksUpdate  func(string)
 }
@@ -60,11 +67,26 @@ func (h *Handler) respondWithUpdatedProfile(c echo.Context, u *User) error {
 }
 
 // NewHandler creates a new user handler
-func NewHandler(store *Store, cld *cloudinary.Client) *Handler {
-	return &Handler{
-		store: store,
-		cld:   cld,
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
+}
+
+// SetUploadLookup lets profiles use images the user uploaded.
+func (h *Handler) SetUploadLookup(uploads uploadLookup) {
+	h.uploads = uploads
+}
+
+// validImage reports whether a profile image value is acceptable: unchanged,
+// cleared, a preset gradient, or an image the user uploaded.
+func (h *Handler) validImage(userID, current, value string) bool {
+	if value == current || value == "" || profileGradient.MatchString(value) {
+		return true
 	}
+	if h.uploads == nil {
+		return false
+	}
+	f, err := h.uploads.OwnedFile(userID, value)
+	return err == nil && f.Kind == "image"
 }
 
 // List handles GET /api/users
@@ -154,109 +176,37 @@ func (h *Handler) UpdateMe(c echo.Context) error {
 	}
 
 	if req.DisplayName != nil {
-		u.DisplayName = *req.DisplayName
-	}
-	if req.AvatarURL != nil {
-		u.AvatarURL = *req.AvatarURL
-	}
-	if req.BannerURL != nil {
-		u.BannerURL = *req.BannerURL
+		name := strings.TrimSpace(*req.DisplayName)
+		if utf8.RuneCountInString(name) > MaxDisplayNameLength {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Display name must be at most 32 characters", nil)
+		}
+		u.DisplayName = name
 	}
 	if req.Bio != nil {
-		u.Bio = *req.Bio
+		bio := strings.TrimSpace(*req.Bio)
+		if utf8.RuneCountInString(bio) > MaxBioLength {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Bio must be at most 190 characters", nil)
+		}
+		u.Bio = bio
+	}
+	if req.AvatarURL != nil {
+		value := strings.TrimSpace(*req.AvatarURL)
+		if !h.validImage(userID, u.AvatarURL, value) {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Avatar must be an image you uploaded", nil)
+		}
+		u.AvatarURL = value
+	}
+	if req.BannerURL != nil {
+		value := strings.TrimSpace(*req.BannerURL)
+		if !h.validImage(userID, u.BannerURL, value) {
+			return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Banner must be an image you uploaded", nil)
+		}
+		u.BannerURL = value
 	}
 
 	if err := h.store.UpdateUser(u); err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update profile", nil)
 	}
 
-	return h.respondWithUpdatedProfile(c, u)
-}
-
-// UploadAvatar handles POST /api/users/me/avatar
-func (h *Handler) UploadAvatar(c echo.Context) error {
-	userID, ok := c.Get("userId").(string)
-	if !ok || userID == "" {
-		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "User not authenticated", nil)
-	}
-
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Image file is required", nil)
-	}
-
-	if fileHeader.Size > MaxAvatarSizeBytes {
-		return middleware.WriteError(c, http.StatusBadRequest, "FILE_TOO_LARGE", fmt.Sprintf("Avatar size must be under %d KB", MaxAvatarSizeBytes/1024), nil)
-	}
-
-	src, err := fileHeader.Open()
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to read file", nil)
-	}
-	defer src.Close()
-
-	fileBytes, err := io.ReadAll(src)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to process file", nil)
-	}
-
-	avatarURL, err := upload.SaveLocalFile("uploads", "avatars", fileHeader.Filename, fileBytes)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save avatar", nil)
-	}
-
-	_, err = h.store.UpdateAvatar(userID, avatarURL, "")
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update user avatar", nil)
-	}
-
-	u, err := h.store.GetUserByID(userID)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to read updated profile", nil)
-	}
-	return h.respondWithUpdatedProfile(c, u)
-}
-
-// UploadBanner handles POST /api/users/me/banner
-func (h *Handler) UploadBanner(c echo.Context) error {
-	userID, ok := c.Get("userId").(string)
-	if !ok || userID == "" {
-		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "User not authenticated", nil)
-	}
-
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Banner image or animated GIF is required", nil)
-	}
-
-	if fileHeader.Size > MaxBannerSizeBytes {
-		return middleware.WriteError(c, http.StatusBadRequest, "FILE_TOO_LARGE", fmt.Sprintf("Banner size must be under %d MB", MaxBannerSizeBytes/(1024*1024)), nil)
-	}
-
-	src, err := fileHeader.Open()
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to read banner file", nil)
-	}
-	defer src.Close()
-
-	fileBytes, err := io.ReadAll(src)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to process banner file", nil)
-	}
-
-	bannerURL, err := upload.SaveLocalFile("uploads", "banners", fileHeader.Filename, fileBytes)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save banner", nil)
-	}
-
-	_, err = h.store.UpdateBanner(userID, bannerURL, "")
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update user banner", nil)
-	}
-
-	u, err := h.store.GetUserByID(userID)
-	if err != nil {
-		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to read updated profile", nil)
-	}
 	return h.respondWithUpdatedProfile(c, u)
 }

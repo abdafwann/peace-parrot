@@ -45,7 +45,7 @@ func (s *Store) CreateChannel(channel *Channel) error {
 
 	query := `
 		INSERT INTO channels (id, name, type, topic, position, created_by, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)
 	`
 
 	_, err := s.db.Exec(query,
@@ -64,7 +64,7 @@ func (s *Store) CreateChannel(channel *Channel) error {
 // GetChannelByID retrieves a channel by ID
 func (s *Store) GetChannelByID(id string) (*Channel, error) {
 	query := `
-		SELECT id, name, type, topic, position, created_by, created_at, updated_at
+		SELECT id, name, type, topic, position, COALESCE(created_by, ''), created_at, updated_at
 		FROM channels WHERE id = ?
 	`
 
@@ -93,7 +93,7 @@ func (s *Store) GetChannelByID(id string) (*Channel, error) {
 // ListChannels retrieves all channels ordered by position
 func (s *Store) ListChannels() ([]*Channel, error) {
 	query := `
-		SELECT id, name, type, topic, position, created_by, created_at, updated_at
+		SELECT id, name, type, topic, position, COALESCE(created_by, ''), created_at, updated_at
 		FROM channels ORDER BY position ASC
 	`
 
@@ -156,11 +156,40 @@ func (s *Store) UpdateChannel(channel *Channel) error {
 	return nil
 }
 
-// DeleteChannel deletes a channel
-func (s *Store) DeleteChannel(id string) error {
-	query := `DELETE FROM channels WHERE id = ?`
+// channelMessageChildren lists the tables whose rows point at a channel's
+// messages. They are removed before the messages so foreign keys hold.
+var channelMessageChildren = []string{
+	"reactions",
+	"pinned_messages",
+	"link_previews",
+	"message_requests",
+}
 
-	result, err := s.db.Exec(query, id)
+// DeleteChannel deletes a channel together with its messages and everything
+// attached to them.
+func (s *Store) DeleteChannel(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	const channelMessages = `SELECT id FROM messages WHERE channel_id = ?`
+	for _, table := range channelMessageChildren {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE message_id IN (`+channelMessages+`)`, id); err != nil {
+			return err
+		}
+	}
+	// Read markers in other channels never point at these messages, but
+	// clear any that do so the delete cannot be blocked.
+	if _, err := tx.Exec(`DELETE FROM channel_read_state WHERE channel_id = ? OR last_message_id IN (`+channelMessages+`)`, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages WHERE channel_id = ?`, id); err != nil {
+		return err
+	}
+
+	result, err := tx.Exec(`DELETE FROM channels WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -173,7 +202,7 @@ func (s *Store) DeleteChannel(id string) error {
 		return ErrChannelNotFound
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 // ChannelPositionItem represents an ID and new position pair
@@ -206,4 +235,3 @@ func (s *Store) ReorderChannels(items []ChannelPositionItem) error {
 
 	return tx.Commit()
 }
-

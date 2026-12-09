@@ -3,8 +3,10 @@ package soundboard
 import (
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/abdafwann/peace-parrot/internal/auth"
+	"github.com/abdafwann/peace-parrot/internal/upload"
 	"github.com/abdafwann/peace-parrot/internal/user"
 	"github.com/abdafwann/peace-parrot/internal/websocket"
 	"github.com/abdafwann/peace-parrot/pkg/middleware"
@@ -15,10 +17,20 @@ type userStore interface {
 	GetUserByID(id string) (*user.User, error)
 }
 
+type uploadLookup interface {
+	OwnedFile(ownerID, url string) (*upload.File, error)
+}
+
 type Handler struct {
 	store     *Store
 	hub       *websocket.Hub
 	userStore userStore
+	uploads   uploadLookup
+}
+
+// SetUploadLookup lets soundboard items use audio the creator uploaded.
+func (h *Handler) SetUploadLookup(uploads uploadLookup) {
+	h.uploads = uploads
 }
 
 func NewHandler(store *Store, hub *websocket.Hub, userStore userStore) *Handler {
@@ -40,13 +52,9 @@ func (h *Handler) List(c echo.Context) error {
 
 // Create handles POST /api/soundboard
 func (h *Handler) Create(c echo.Context) error {
-	var userID *string
-	if id, ok := c.Get("userId").(string); ok && id != "" {
-		userID = &id
-	} else if id, ok := c.Get("user_id").(string); ok && id != "" {
-		userID = &id
-	} else if id, ok := c.Get("userID").(string); ok && id != "" {
-		userID = &id
+	userID := auth.GetUserID(c)
+	if userID == "" {
+		return middleware.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
 	}
 
 	var req CreateSoundboardItemRequest
@@ -54,14 +62,27 @@ func (h *Handler) Create(c echo.Context) error {
 		return middleware.WriteError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body", nil)
 	}
 
-	if strings.TrimSpace(req.Name) == "" {
-		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Name is required", nil)
+	req.Name = strings.TrimSpace(req.Name)
+	req.Emoji = strings.TrimSpace(req.Emoji)
+	req.Duration = strings.TrimSpace(req.Duration)
+	req.CustomURL = strings.TrimSpace(req.CustomURL)
+	if req.Name == "" || utf8.RuneCountInString(req.Name) > 32 {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Name must be 1-32 characters", nil)
 	}
-	if strings.TrimSpace(req.CustomURL) == "" {
+	if utf8.RuneCountInString(req.Emoji) > 8 || utf8.RuneCountInString(req.Duration) > 16 {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Emoji or duration is too long", nil)
+	}
+	if req.CustomURL == "" {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Custom URL is required", nil)
 	}
+	if h.uploads == nil {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Sound uploads are not available", nil)
+	}
+	if f, err := h.uploads.OwnedFile(userID, req.CustomURL); err != nil || f.Kind != "audio" {
+		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Sound must be an audio file you uploaded", nil)
+	}
 
-	item, err := h.store.Create(&req, userID)
+	item, err := h.store.Create(&req, &userID)
 	if err != nil {
 		return middleware.WriteError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create soundboard item", nil)
 	}

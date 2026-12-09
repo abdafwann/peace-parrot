@@ -3,6 +3,7 @@ package channel
 import (
 	"net/http"
 
+	"github.com/abdafwann/peace-parrot/internal/auth"
 	"github.com/abdafwann/peace-parrot/pkg/middleware"
 	"github.com/labstack/echo/v4"
 )
@@ -76,13 +77,12 @@ func (h *Handler) Create(c echo.Context) error {
 		return middleware.WriteError(c, http.StatusBadRequest, "VALIDATION_ERROR", "Type must be 'text' or 'voice'", nil)
 	}
 
-	// TODO: Get user ID from JWT middleware
 	channel := &Channel{
-		Name:     req.Name,
-		Type:     req.Type,
-		Topic:    req.Topic,
-		Position: req.Position,
-		CreatedBy: "system", // TODO: Get from JWT
+		Name:      req.Name,
+		Type:      req.Type,
+		Topic:     req.Topic,
+		Position:  req.Position,
+		CreatedBy: auth.GetUserID(c),
 	}
 
 	if err := h.store.CreateChannel(channel); err != nil {
@@ -202,4 +202,3 @@ func (h *Handler) Reorder(c echo.Context) error {
 
 	return c.NoContent(http.StatusOK)
 }
-

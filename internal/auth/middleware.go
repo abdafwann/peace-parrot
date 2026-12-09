@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -12,12 +13,13 @@ import (
 // ContextKey for storing claims in context
 const ClaimsContextKey = "claims"
 
-// JWTMiddleware validates JWT tokens
+// BanChecker reports whether a user is banned.
 type BanChecker interface {
 	IsUserBanned(userID string) (bool, error)
 }
 
-func JWTMiddleware(jwtMgr *JWTManager, bans BanChecker) echo.MiddlewareFunc {
+// AuthMiddleware requires a live session token from an unbanned user.
+func AuthMiddleware(sessions *SessionManager, bans BanChecker) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			authHeader := c.Request().Header.Get("Authorization")
@@ -32,12 +34,14 @@ func JWTMiddleware(jwtMgr *JWTManager, bans BanChecker) echo.MiddlewareFunc {
 			}
 
 			tokenString := parts[1]
-			claims, err := jwtMgr.ValidateToken(tokenString)
-			if err != nil {
-				if err == ErrTokenExpired {
-					return middleware.WriteError(c, http.StatusUnauthorized, "TOKEN_EXPIRED", "Session expired. Please log in again.", nil)
-				}
+			claims, err := sessions.ValidateToken(tokenString)
+			switch {
+			case errors.Is(err, ErrTokenExpired):
+				return middleware.WriteError(c, http.StatusUnauthorized, "TOKEN_EXPIRED", "Session expired. Please log in again.", nil)
+			case errors.Is(err, ErrTokenInvalid):
 				return middleware.WriteError(c, http.StatusUnauthorized, "TOKEN_INVALID", "Invalid token", nil)
+			case err != nil:
+				return middleware.WriteError(c, http.StatusServiceUnavailable, "SESSION_UNAVAILABLE", "Unable to check session", nil)
 			}
 			if bans == nil {
 				return middleware.WriteError(c, http.StatusServiceUnavailable, "MODERATION_UNAVAILABLE", "Unable to check account status", nil)

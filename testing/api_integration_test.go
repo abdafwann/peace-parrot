@@ -5,13 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,16 +22,16 @@ import (
 	"github.com/abdafwann/peace-parrot/internal/message"
 	"github.com/abdafwann/peace-parrot/internal/moderation"
 	"github.com/abdafwann/peace-parrot/internal/server"
+	"github.com/abdafwann/peace-parrot/internal/soundboard"
 	"github.com/abdafwann/peace-parrot/internal/upload"
 	"github.com/abdafwann/peace-parrot/internal/user"
 	"github.com/abdafwann/peace-parrot/internal/websocket"
-	"github.com/abdafwann/peace-parrot/pkg/cloudinary"
 	pkgdb "github.com/abdafwann/peace-parrot/pkg/database"
 	"github.com/labstack/echo/v4"
 )
 
 // setupTestServer boots an ephemeral SQLite database with migrations and configured Echo router
-func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, func()) {
+func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.SessionManager, func()) {
 	t.Helper()
 
 	tempDir := t.TempDir()
@@ -52,8 +52,7 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 		t.Fatalf("failed to open test db: %v", err)
 	}
 
-	jwtSecret := "test-secret-key-12345678901234567890"
-	jwtMgr := auth.NewJWTManager(jwtSecret, 86400)
+	jwtMgr := auth.NewSessionManager(db, 24*time.Hour)
 
 	hub := websocket.NewHub()
 	go hub.Run()
@@ -66,16 +65,23 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 	serverStore := server.NewStore(db)
 
 	authHandler := auth.NewAuthHandler(userStore, inviteStore, jwtMgr, moderationStore)
-	requireAuth := auth.JWTMiddleware(jwtMgr, moderationStore)
+	authHandler.SetSetupToken(testSetupToken)
+	requireAuth := auth.AuthMiddleware(jwtMgr, moderationStore)
 	inviteHandler := invite.NewHandler(inviteStore)
-	userHandler := user.NewHandler(userStore, nil)
+	inviteHandler.SetSetupCheck(authHandler.SetupCodeValid)
+	uploadStore := upload.NewStore(db)
+	userHandler := user.NewHandler(userStore)
+	userHandler.SetUploadLookup(uploadStore)
 	channelHandler := channel.NewHandler(channelStore)
 	messageHandler := message.NewHandler(messageStore, userStore)
+	messageHandler.SetUploadLookup(uploadStore)
 	reactionHandler := message.NewReactionHandler(messageStore)
 	pinHandler := message.NewPinHandler(messageStore)
-	moderationHandler := moderation.NewHandler(moderationStore, hub.DisconnectUser)
-	serverHandler := server.NewHandler(serverStore, userStore, moderationStore, nil, hub)
-	uploadHandler := upload.NewHandler(nil, uploadsDir)
+	serverHandler := server.NewHandler(serverStore, userStore, moderationStore, hub)
+	serverHandler.SetSessionRevoker(jwtMgr.RevokeUser)
+	uploadHandler := upload.NewHandler(uploadStore, uploadsDir)
+	soundboardHandler := soundboard.NewHandler(soundboard.NewStore(db), hub, userStore)
+	soundboardHandler.SetUploadLookup(uploadStore)
 
 	e := echo.New()
 	e.HideBanner = true
@@ -86,6 +92,9 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 	authGroup := api.Group("/auth")
 	authGroup.POST("/register", authHandler.Register)
 	authGroup.POST("/login", authHandler.Login)
+	authGroup.POST("/logout", authHandler.Logout, requireAuth)
+	authGroup.POST("/password", authHandler.ChangePassword, requireAuth)
+	authGroup.POST("/logout-all", authHandler.LogoutAll, requireAuth)
 
 	// Invites
 	api.GET("/invites/validate/:code", inviteHandler.Validate)
@@ -102,6 +111,7 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 	channels := api.Group("/channels")
 	channels.GET("", channelHandler.List, requireAuth)
 	channels.POST("", channelHandler.Create, requireAuth, auth.RequireAdminMiddleware(userStore))
+	channels.DELETE("/:id", channelHandler.Delete, requireAuth, auth.RequireAdminMiddleware(userStore))
 	channels.GET("/:id/messages", messageHandler.List, requireAuth)
 	channels.POST("/:id/messages", messageHandler.Create, requireAuth)
 	channels.GET("/:id/pins", pinHandler.ListPins, requireAuth)
@@ -118,6 +128,7 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 	// Uploads
 	api.POST("/upload", uploadHandler.UploadFile, requireAuth)
 	upload.RegisterPrivateFiles(e, uploadsDir, requireAuth)
+	api.POST("/soundboard", soundboardHandler.Create, requireAuth)
 
 	// Server Settings & Roles
 	api.GET("/server", serverHandler.GetServerSettings, requireAuth)
@@ -126,20 +137,15 @@ func setupTestServer(t *testing.T) (*echo.Echo, *pkgdb.DB, *auth.JWTManager, fun
 	adminServer.PATCH("", serverHandler.UpdateServerSettings)
 	adminServer.POST("/icon", serverHandler.UploadServerIcon)
 	adminServer.POST("/mutes/:userId", serverHandler.MuteUser)
+	adminServer.DELETE("/mutes/:userId", serverHandler.UnmuteUser)
+	adminServer.POST("/bans/:userId", serverHandler.BanUser)
+	adminServer.DELETE("/bans/:userId", serverHandler.UnbanUser)
+	adminServer.POST("/kicks/:userId", serverHandler.KickUser)
 	adminServer.PATCH("/members/:userId/role", serverHandler.UpdateMemberRole)
 	adminServer.POST("/roles", serverHandler.CreateRole)
 	adminServer.POST("/roles/:id/icon", serverHandler.UploadRoleIcon)
 	adminServer.PATCH("/roles/:id", serverHandler.UpdateRole)
 	adminServer.DELETE("/roles/:id", serverHandler.DeleteRole)
-
-	// Moderation
-	mod := api.Group("/moderation", requireAuth)
-	mod.POST("/kick/:userId", moderationHandler.Kick)
-	mod.POST("/ban/:userId", moderationHandler.Ban)
-	mod.DELETE("/ban/:userId", moderationHandler.Unban)
-	mod.POST("/mute/:userId", moderationHandler.Mute)
-	mod.DELETE("/mute/:userId", moderationHandler.Unmute)
-	mod.GET("/status/:userId", moderationHandler.CheckStatus)
 
 	cleanup := func() {
 		_ = db.Close()
@@ -213,7 +219,6 @@ func TestAdminMuteHasNoAutomaticExpiry(t *testing.T) {
 	token, _ := registerHelper(t, e, "owner", "Password123!", "Owner", "")
 	for _, tc := range []struct{ route, body, username string }{
 		{"/api/server/mutes/", `{"durationMinutes":1}`, "targetone"},
-		{"/api/moderation/mute/", `{"duration_minutes":1}`, "targettwo"},
 	} {
 		t.Run(tc.username, func(t *testing.T) {
 			member := &user.User{Username: tc.username, PasswordHash: "unused"}
@@ -293,45 +298,121 @@ type testRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f testRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestProfileUploadNeverUsesCloudinary(t *testing.T) {
-	e, db, jwtMgr, cleanup := setupTestServer(t)
-	defer cleanup()
-	token, _ := registerHelper(t, e, "avataruser", "Password123!", "Avatar", "")
-	old := http.DefaultTransport
-	requests := 0
-	http.DefaultTransport = testRoundTrip(func(*http.Request) (*http.Response, error) {
-		requests++
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"secure_url":"https://example.com/avatar","public_id":"old"}`))}, nil
-	})
-	defer func() { http.DefaultTransport = old }()
-	cld := cloudinary.NewClient(cloudinary.Config{CloudName: "test", APIKey: "test", APISecret: "test"})
-	h := user.NewHandler(user.NewStore(db), cld)
-	e.POST("/avatar-test", h.UploadAvatar, auth.JWTMiddleware(jwtMgr, moderation.NewStore(db)))
-	e.POST("/banner-test", h.UploadBanner, auth.JWTMiddleware(jwtMgr, moderation.NewStore(db)))
-	t.Chdir(t.TempDir())
-	for _, category := range []string{"avatar", "banner"} {
-		t.Run(category, func(t *testing.T) {
-			var body bytes.Buffer
-			w := multipart.NewWriter(&body)
-			file, err := w.CreateFormFile("file", category+".png")
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = file.Write([]byte("test image"))
-			_ = w.Close()
-			req := httptest.NewRequest(http.MethodPost, "/"+category+"-test", &body)
-			req.Header.Set(echo.HeaderContentType, w.FormDataContentType())
-			req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
-			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, req)
-			if requests != 0 {
-				t.Fatalf("made %d external requests", requests)
-			}
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/uploads/"+category+"s/") {
-				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
-			}
-		})
+// uploadHelper uploads content through /api/upload and returns the stored URL.
+func uploadHelper(t *testing.T, e *echo.Echo, token, filename string, content []byte) string {
+	t.Helper()
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	part, err := w.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatal(err)
 	}
+	_, _ = part.Write(content)
+	_ = w.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
+	req.Header.Set(echo.HeaderContentType, w.FormDataContentType())
+	req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var uploaded upload.FileResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatal(err)
+	}
+	return uploaded.URL
+}
+
+var testPNG = []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00")
+
+func TestProfileImagesMustBeOwnUploadsOrGradients(t *testing.T) {
+	e, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "imageowner", "Password123!", "Owner", "")
+	invite := createInviteHelper(t, e, token, 1)
+	otherToken, _ := registerHelper(t, e, "imageother", "Password123!", "Other", invite)
+	ownImage := uploadHelper(t, e, token, "me.png", testPNG)
+	otherImage := uploadHelper(t, e, otherToken, "other.png", testPNG)
+	notImage := uploadHelper(t, e, token, "fake.png", []byte("<html></html>"))
+	patch := func(body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPatch, "/api/users/me", strings.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("PATCH %s = %d, want %d: %s", body, rec.Code, want, rec.Body.String())
+		}
+	}
+	patch(fmt.Sprintf(`{"avatarUrl":%q}`, ownImage), http.StatusOK)
+	patch(`{"bannerUrl":"linear-gradient(135deg, #064e3b, #047857, #10b981)"}`, http.StatusOK)
+	patch(`{"avatarUrl":""}`, http.StatusOK)
+	patch(`{"avatarUrl":"https://tracker.example/pixel.png"}`, http.StatusBadRequest)
+	patch(fmt.Sprintf(`{"avatarUrl":%q}`, otherImage), http.StatusBadRequest)
+	patch(fmt.Sprintf(`{"bannerUrl":%q}`, notImage), http.StatusBadRequest)
+	patch(`{"bannerUrl":"linear-gradient(135deg, red, url(https://x))"}`, http.StatusBadRequest)
+	patch(fmt.Sprintf(`{"displayName":%q}`, strings.Repeat("n", 33)), http.StatusBadRequest)
+	patch(fmt.Sprintf(`{"bio":%q}`, strings.Repeat("b", 191)), http.StatusBadRequest)
+}
+
+func TestSoundboardSoundMustBeOwnAudioUpload(t *testing.T) {
+	e, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "soundowner", "Password123!", "Owner", "")
+	invite := createInviteHelper(t, e, token, 1)
+	otherToken, _ := registerHelper(t, e, "soundother", "Password123!", "Other", invite)
+	mp3 := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), make([]byte, 64)...)
+	own := uploadHelper(t, e, token, "horn.mp3", mp3)
+	foreign := uploadHelper(t, e, otherToken, "theirs.mp3", mp3)
+	image := uploadHelper(t, e, token, "pic.png", testPNG)
+	create := func(body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/soundboard", strings.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("POST %s = %d, want %d: %s", body, rec.Code, want, rec.Body.String())
+		}
+	}
+	create(fmt.Sprintf(`{"name":"Horn","customUrl":%q}`, own), http.StatusCreated)
+	create(fmt.Sprintf(`{"name":"Stolen","customUrl":%q}`, foreign), http.StatusBadRequest)
+	create(fmt.Sprintf(`{"name":"Picture","customUrl":%q}`, image), http.StatusBadRequest)
+	create(`{"name":"Remote","customUrl":"https://tracker.example/x.mp3"}`, http.StatusBadRequest)
+	create(fmt.Sprintf(`{"name":%q,"customUrl":%q}`, strings.Repeat("n", 33), own), http.StatusBadRequest)
+}
+
+func TestMessageAttachmentsMustBeOwnUploads(t *testing.T) {
+	e, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "attachowner", "Password123!", "Owner", "")
+	invite := createInviteHelper(t, e, token, 1)
+	otherToken, _ := registerHelper(t, e, "attachother", "Password123!", "Other", invite)
+	own := uploadHelper(t, e, token, "pic.png", testPNG)
+	foreign := uploadHelper(t, e, otherToken, "theirs.png", testPNG)
+	send := func(attachments string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/channels/1/messages", strings.NewReader(`{"content":"x","attachments":`+attachments+`}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("attachments %s = %d, want %d: %s", attachments, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	body := send(fmt.Sprintf(`[{"url":%q,"filename":"evil.exe","size":1,"type":"image","mimeType":"image/png"}]`, own), http.StatusCreated)
+	if !strings.Contains(body, `"filename":"pic.png"`) || strings.Contains(body, "evil.exe") {
+		t.Fatalf("client metadata was trusted: %s", body)
+	}
+	send(fmt.Sprintf(`[{"url":%q}]`, foreign), http.StatusBadRequest)
+	send(`[{"url":"https://tracker.example/pixel.png"}]`, http.StatusBadRequest)
+	many := strings.TrimSuffix(strings.Repeat(fmt.Sprintf(`{"url":%q},`, own), 11), ",")
+	send("["+many+"]", http.StatusBadRequest)
 }
 
 func TestProfileChangesNotifyAfterPersistence(t *testing.T) {
@@ -339,7 +420,7 @@ func TestProfileChangesNotifyAfterPersistence(t *testing.T) {
 	defer cleanup()
 	token, account := registerHelper(t, e, "profileuser", "Password123!", "Before", "")
 	store := user.NewStore(db)
-	h := user.NewHandler(store, nil)
+	h := user.NewHandler(store)
 	var events []user.UserResponse
 	h.SetProfileUpdateNotifier(func(profile user.UserResponse) {
 		persisted, err := store.GetUserByID(profile.ID)
@@ -348,11 +429,9 @@ func TestProfileChangesNotifyAfterPersistence(t *testing.T) {
 		}
 		events = append(events, profile)
 	})
-	requireAuth := auth.JWTMiddleware(jwtMgr, moderation.NewStore(db))
+	requireAuth := auth.AuthMiddleware(jwtMgr, moderation.NewStore(db))
 	e.PATCH("/profile-test", h.UpdateMe, requireAuth)
-	e.POST("/avatar-event-test", h.UploadAvatar, requireAuth)
-	e.POST("/banner-event-test", h.UploadBanner, requireAuth)
-	t.Chdir(t.TempDir())
+	h.SetUploadLookup(upload.NewStore(db))
 
 	invalid := httptest.NewRequest(http.MethodPatch, "/profile-test", strings.NewReader(`{"displayName":`))
 	invalid.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
@@ -371,28 +450,29 @@ func TestProfileChangesNotifyAfterPersistence(t *testing.T) {
 	if rec.Code != http.StatusOK || len(events) != 1 || events[0].ID != account.ID || events[0].Role != "Admin" || events[0].DisplayName != "After" {
 		t.Fatalf("profile status=%d events=%+v body=%s", rec.Code, events, rec.Body.String())
 	}
-	for i, category := range []string{"avatar", "banner"} {
-		var body bytes.Buffer
-		writer := multipart.NewWriter(&body)
-		file, err := writer.CreateFormFile("file", category+".png")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = file.Write([]byte("test image"))
-		_ = writer.Close()
-		req := httptest.NewRequest(http.MethodPost, "/"+category+"-event-test", &body)
-		req.Header.Set(echo.HeaderContentType, writer.FormDataContentType())
+	for i, field := range []string{"avatarUrl", "bannerUrl"} {
+		image := uploadHelper(t, e, token, field+".png", testPNG)
+		req := httptest.NewRequest(http.MethodPatch, "/profile-test", strings.NewReader(fmt.Sprintf(`{%q:%q}`, field, image)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || len(events) != 2+i {
-			t.Fatalf("%s status=%d events=%+v body=%s", category, rec.Code, events, rec.Body.String())
+			t.Fatalf("%s status=%d events=%+v body=%s", field, rec.Code, events, rec.Body.String())
 		}
 	}
 }
 
+// testSetupToken is the first-admin setup code used by setupTestServer.
+const testSetupToken = "TEST-SETUP-TOKEN-0001"
+
+// registerHelper registers an account; an empty invite code registers the
+// first (admin) account with the setup token.
 func registerHelper(t *testing.T, e *echo.Echo, username, password, displayName, inviteCode string) (string, user.User) {
 	t.Helper()
+	if inviteCode == "" {
+		inviteCode = testSetupToken
+	}
 	regBody := map[string]string{
 		"username":     username,
 		"password":     password,
@@ -517,29 +597,36 @@ func TestUploadedFilesRequireAuthentication(t *testing.T) {
 	}
 }
 
-func TestIconUploadWorksWithoutCloudinary(t *testing.T) {
+func TestIconUploadsAreLocalAndSniffed(t *testing.T) {
 	e, _, _, cleanup := setupTestServer(t)
 	defer cleanup()
 	token, _ := registerHelper(t, e, "owner", "Password123!", "Owner", "")
 	t.Chdir(t.TempDir())
+	post := func(route string, content []byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		file, err := writer.CreateFormFile("icon", "icon.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = file.Write(content)
+		_ = writer.Close()
+		req := httptest.NewRequest(http.MethodPost, route, &body)
+		req.Header.Set(echo.HeaderContentType, writer.FormDataContentType())
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
 	for _, tc := range []struct{ route, category string }{
 		{"/api/server/icon", "server"},
 		{"/api/server/roles/role-member/icon", "roles"},
 	} {
 		t.Run(tc.category, func(t *testing.T) {
-			var body bytes.Buffer
-			writer := multipart.NewWriter(&body)
-			file, err := writer.CreateFormFile("icon", "icon.png")
-			if err != nil {
-				t.Fatal(err)
+			if rec := post(tc.route, []byte("<svg onload=alert(1)>")); rec.Code != http.StatusBadRequest {
+				t.Fatalf("non-image with .png name: status = %d: %s", rec.Code, rec.Body.String())
 			}
-			_, _ = file.Write([]byte("test image"))
-			_ = writer.Close()
-			req := httptest.NewRequest(http.MethodPost, tc.route, &body)
-			req.Header.Set(echo.HeaderContentType, writer.FormDataContentType())
-			req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
-			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, req)
+			rec := post(tc.route, testPNG)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 			}
@@ -569,6 +656,198 @@ func createInviteHelper(t *testing.T, e *echo.Echo, token string, durationHours 
 	var inv invite.Invite
 	_ = json.Unmarshal(rec.Body.Bytes(), &inv)
 	return inv.Code
+}
+
+func TestMessageHistoryIncludesReactionsForCurrentUser(t *testing.T) {
+	e, db, jwtMgr, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, owner := registerHelper(t, e, "reactionowner", "Password123!", "Owner", "")
+	other := &user.User{Username: "reactionother", PasswordHash: "unused"}
+	if err := user.NewStore(db).CreateUser(other); err != nil {
+		t.Fatal(err)
+	}
+	otherToken, err := jwtMgr.GenerateToken(other.ID, other.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, credential, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+credential)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, rec.Code, status, rec.Body.String())
+		}
+		return rec
+	}
+	created := request(http.MethodPost, "/api/channels/1/messages", token, `{"content":"hello"}`, http.StatusCreated)
+	var msg struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &msg); err != nil || msg.ID == "" {
+		t.Fatalf("invalid message: %s: %v", created.Body.String(), err)
+	}
+	request(http.MethodPost, "/api/messages/"+msg.ID+"/reactions", token, `{"emoji":"🚀"}`, http.StatusOK)
+	for _, tc := range []struct {
+		token string
+		want  bool
+	}{{token, true}, {otherToken, false}} {
+		var messages []struct {
+			ID        string `json:"id"`
+			Reactions []struct {
+				Emoji   string `json:"emoji"`
+				Count   int    `json:"count"`
+				Reacted bool   `json:"reacted"`
+			} `json:"reactions"`
+		}
+		rec := request(http.MethodGet, "/api/channels/1/messages", tc.token, "", http.StatusOK)
+		if err := json.Unmarshal(rec.Body.Bytes(), &messages); err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) != 1 || messages[0].ID != msg.ID || len(messages[0].Reactions) != 1 || messages[0].Reactions[0].Emoji != "🚀" || messages[0].Reactions[0].Count != 1 || messages[0].Reactions[0].Reacted != tc.want {
+			t.Fatalf("unexpected history for %s: %s", owner.ID, rec.Body.String())
+		}
+	}
+}
+
+func TestReactionNotificationsOnlyOnChanges(t *testing.T) {
+	e, db, jwtMgr, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "reactnotify", "Password123!", "Owner", "")
+	store := message.NewStore(db)
+	handler := message.NewReactionHandler(store)
+	var notifications []string
+	handler.SetReactionNotifier(func(channelID, messageID string) {
+		notifications = append(notifications, channelID+":"+messageID)
+	})
+	requireAuth := auth.AuthMiddleware(jwtMgr, moderation.NewStore(db))
+	e.POST("/test/reactions/:id", handler.AddReaction, requireAuth)
+	e.DELETE("/test/reactions/:id/:emoji", handler.RemoveReaction, requireAuth)
+	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: status %d, want %d: %s", method, path, rec.Code, status, rec.Body.String())
+		}
+		return rec
+	}
+	created := request(http.MethodPost, "/api/channels/1/messages", `{"content":"hello"}`, http.StatusCreated)
+	var msg struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &msg); err != nil || msg.ID == "" {
+		t.Fatalf("invalid message: %s: %v", created.Body.String(), err)
+	}
+	request(http.MethodPost, "/test/reactions/"+msg.ID, `{"emoji":"🚀"}`, http.StatusOK)
+	request(http.MethodPost, "/test/reactions/"+msg.ID, `{"emoji":"🚀"}`, http.StatusOK)
+	if len(notifications) != 1 || notifications[0] != "1:"+msg.ID {
+		t.Fatalf("notifications after duplicate add: %v", notifications)
+	}
+	request(http.MethodDelete, "/test/reactions/"+msg.ID+"/%F0%9F%9A%80", "", http.StatusOK)
+	if len(notifications) != 2 || notifications[1] != "1:"+msg.ID {
+		t.Fatalf("notifications after remove: %v", notifications)
+	}
+}
+
+func TestMessageRetryIsIdempotentAfterEdit(t *testing.T) {
+	e, db, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "retryowner", "Password123!", "Owner", "")
+	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, rec.Code, status, rec.Body.String())
+		}
+		return rec
+	}
+	const original = `{"requestId":"935b6d43-cd54-4d40-8778-cd060615a8c8","content":"hello 👋"}`
+	created := request(http.MethodPost, "/api/channels/1/messages", original, http.StatusCreated)
+	var first struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &first); err != nil || first.ID == "" {
+		t.Fatalf("invalid response: %s: %v", created.Body.String(), err)
+	}
+	request(http.MethodPatch, "/api/messages/"+first.ID, `{"content":"edited"}`, http.StatusOK)
+	retry := request(http.MethodPost, "/api/channels/1/messages", original, http.StatusOK)
+	var repeated struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(retry.Body.Bytes(), &repeated); err != nil || repeated.ID != first.ID {
+		t.Fatalf("retry created different message: %s: %v", retry.Body.String(), err)
+	}
+	request(http.MethodPost, "/api/channels/1/messages", `{"requestId":"935b6d43-cd54-4d40-8778-cd060615a8c8","content":"different"}`, http.StatusConflict)
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM messages WHERE channel_id = ?", "1").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("message count = %d, error = %v", count, err)
+	}
+}
+
+func TestConcurrentMessageRetriesCreateOneMessageAndNotification(t *testing.T) {
+	e, db, jwtMgr, cleanup := setupTestServer(t)
+	defer cleanup()
+	token, _ := registerHelper(t, e, "concurrentowner", "Password123!", "Owner", "")
+	handler := message.NewHandler(message.NewStore(db), user.NewStore(db))
+	var mu sync.Mutex
+	var notifications []string
+	handler.SetMessageNotifier(func(msg *message.Message, requestID string) {
+		mu.Lock()
+		defer mu.Unlock()
+		notifications = append(notifications, msg.ID+":"+requestID)
+	})
+	e.POST("/test/channels/:id/messages", handler.Create, auth.AuthMiddleware(jwtMgr, moderation.NewStore(db)))
+	const requestID = "42f02e26-9774-484f-9c41-1175c9b622c6"
+	const workers = 8
+	results := make(chan *httptest.ResponseRecorder, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/test/channels/1/messages", strings.NewReader(`{"requestId":"`+requestID+`","content":"hello"}`))
+			req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			results <- rec
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var id string
+	created := 0
+	for rec := range results {
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
+		}
+		if rec.Code == http.StatusCreated {
+			created++
+		}
+		var response struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.ID == "" {
+			t.Fatalf("invalid response %s: %v", rec.Body.String(), err)
+		}
+		if id != "" && id != response.ID {
+			t.Fatalf("different message IDs: %q and %q", id, response.ID)
+		}
+		id = response.ID
+	}
+	if created != 1 || len(notifications) != 1 || notifications[0] != id+":"+requestID {
+		t.Fatalf("created %d, notifications %v", created, notifications)
+	}
 }
 
 func TestFullAPILifecycle(t *testing.T) {
@@ -914,7 +1193,7 @@ func TestModerationAndRoles(t *testing.T) {
 		"reason":   "Spamming text",
 	}
 	bodyBytes, _ = json.Marshal(muteBody)
-	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/moderation/mute/%s", memberUser.ID), bytes.NewReader(bodyBytes))
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/server/mutes/%s", memberUser.ID), bytes.NewReader(bodyBytes))
 	req.Header.Set(echo.HeaderAuthorization, "Bearer "+adminToken)
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec = httptest.NewRecorder()
@@ -925,12 +1204,122 @@ func TestModerationAndRoles(t *testing.T) {
 	}
 
 	// 4. Admin unmutes member
-	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/moderation/mute/%s", memberUser.ID), nil)
+	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/server/mutes/%s", memberUser.ID), nil)
 	req.Header.Set(echo.HeaderAuthorization, "Bearer "+adminToken)
 	rec = httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent {
 		t.Fatalf("Unmute user failed: %d, body: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestModerationGuardsProtectOwnerSelfAndLastAdmin(t *testing.T) {
+	e, db, jwtMgr, cleanup := setupTestServer(t)
+	defer cleanup()
+	ownerToken, owner := registerHelper(t, e, "serverowner", "Password123!", "Owner", "")
+	users := user.NewStore(db)
+	second := &user.User{Username: "secondadmin", PasswordHash: "unused", Role: "Admin"}
+	member := &user.User{Username: "plainmember", PasswordHash: "unused"}
+	for _, u := range []*user.User{second, member} {
+		if err := users.CreateUser(u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secondToken, _ := jwtMgr.GenerateToken(second.ID, second.Username)
+	call := func(method, path, token, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, rec.Code, want, rec.Body.String())
+		}
+	}
+	// Nobody can ban, mute, or kick themselves or the owner.
+	for _, action := range []string{"bans", "mutes", "kicks"} {
+		call(http.MethodPost, "/api/server/"+action+"/"+second.ID, secondToken, "", http.StatusBadRequest)
+		call(http.MethodPost, "/api/server/"+action+"/"+owner.ID, secondToken, "", http.StatusForbidden)
+		call(http.MethodPost, "/api/server/"+action+"/missing-user", ownerToken, "", http.StatusNotFound)
+	}
+	// Roles must exist; names are normalized to the stored spelling.
+	call(http.MethodPatch, "/api/server/members/"+member.ID+"/role", ownerToken, `{"role":"Superuser"}`, http.StatusBadRequest)
+	call(http.MethodPatch, "/api/server/members/"+member.ID+"/role", ownerToken, `{"role":"moderator"}`, http.StatusOK)
+	if u, _ := users.GetUserByID(member.ID); u.Role != "Moderator" {
+		t.Fatalf("role = %q, want Moderator", u.Role)
+	}
+	// The owner's role is fixed, and the last admin cannot be demoted.
+	call(http.MethodPatch, "/api/server/members/"+owner.ID+"/role", secondToken, `{"role":"Member"}`, http.StatusForbidden)
+	call(http.MethodPatch, "/api/server/members/"+second.ID+"/role", secondToken, `{"role":"Member"}`, http.StatusOK)
+	// Defense in depth: if the owner somehow lost Admin, the last remaining
+	// admin still cannot demote themselves.
+	if _, err := db.Exec("UPDATE users SET role = CASE WHEN id = ? THEN 'Member' ELSE 'Admin' END WHERE id IN (?, ?)", owner.ID, owner.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPatch, "/api/server/members/"+second.ID+"/role", secondToken, `{"role":"Member"}`, http.StatusConflict)
+}
+
+func TestRolesAreBadgesWithFixedBuiltins(t *testing.T) {
+	e, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	admin, _ := registerHelper(t, e, "roleadmin", "Password123!", "Admin", "")
+	invite := createInviteHelper(t, e, admin, 1)
+	_, member := registerHelper(t, e, "rolemember", "Password123!", "Member", invite)
+	call := func(method, path, body string, want int) map[string]interface{} {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+admin)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s %s = %d, want %d: %s", method, path, body, rec.Code, want, rec.Body.String())
+		}
+		var out map[string]interface{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	memberRole := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/api/users", nil)
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+admin)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		var users []user.User
+		if err := json.Unmarshal(rec.Body.Bytes(), &users); err != nil {
+			t.Fatalf("decode users: %v: %s", err, rec.Body.String())
+		}
+		for _, u := range users {
+			if u.ID == member.ID {
+				return u.Role
+			}
+		}
+		t.Fatal("member not listed")
+		return ""
+	}
+
+	call(http.MethodPost, "/api/server/roles", `{"name":"admin","color":"#123456"}`, http.StatusConflict)
+	call(http.MethodPost, "/api/server/roles", `{"name":"Gamer","color":"red"}`, http.StatusBadRequest)
+	gamer := call(http.MethodPost, "/api/server/roles", `{"name":"Gamer","color":"#123456","permissions":1023}`, http.StatusCreated)
+	if gamer["permissions"].(float64) != 0 {
+		t.Fatalf("custom role kept permissions: %+v", gamer)
+	}
+	call(http.MethodPost, "/api/server/roles", `{"name":"gamer","color":"#123456"}`, http.StatusConflict)
+	renamed := call(http.MethodPatch, "/api/server/roles/role-admin", `{"name":"Boss","color":"#123456"}`, http.StatusOK)
+	if renamed["name"] != "Admin" {
+		t.Fatalf("built-in role was renamed: %+v", renamed)
+	}
+	call(http.MethodDelete, "/api/server/roles/role-member", "", http.StatusBadRequest)
+
+	id := gamer["id"].(string)
+	call(http.MethodPatch, "/api/server/members/"+member.ID+"/role", `{"role":"Gamer"}`, http.StatusOK)
+	call(http.MethodPatch, "/api/server/roles/"+id, `{"name":"Pro Gamer","color":"#123456"}`, http.StatusOK)
+	if got := memberRole(); got != "Pro Gamer" {
+		t.Fatalf("renamed role not applied to member: %q", got)
+	}
+	call(http.MethodDelete, "/api/server/roles/"+id, "", http.StatusOK)
+	if got := memberRole(); got != "Member" {
+		t.Fatalf("deleted role left member with %q", got)
 	}
 }
