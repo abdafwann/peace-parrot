@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, useCallback, memo } from 'react'
+import { useEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore, memo } from 'react'
 import { useChannelStore } from '../stores/channelStore'
 import { useAuthStore } from '../stores/authStore'
-import { apiFetch, getOptimizedImageUrl } from '../utils/config'
+import { apiFetch, getApiBaseUrl, getOptimizedImageUrl } from '../utils/config'
 import { useServerStore } from '../stores/serverStore'
 import { useWebSocketStore, type WSMessage } from '../stores/websocketStore'
 import { format } from 'date-fns'
@@ -17,6 +17,10 @@ import { PrivateAudio, PrivateLink, PrivateVideo } from './PrivateMedia'
 import { useSettingsStore } from '../stores/settingsStore'
 import { playSoundEffect, showDesktopNotification } from '../utils/soundEffects'
 import { resolveMessageAuthor } from '../utils/messageAuthor'
+import { createReactionSync } from '../utils/reactionSync'
+import { toast } from '../stores/toastStore'
+import { currentDeliverySession, messageDelivery } from '../stores/messageDeliveryStore'
+import { mergeMessageHistory } from '../utils/messageHistory'
 
 interface Reaction {
   emoji: string
@@ -45,6 +49,8 @@ export interface Message {
   editedAt?: string
   deletedAt?: string
   reactions?: Reaction[]
+  deliveryStatus?: 'sending' | 'failed' | 'sent'
+  requestId?: string
 }
 
 // Helper to safely parse any datetime format into local Date
@@ -89,8 +95,19 @@ export function MessageList() {
   const blocksLoaded = useBlockStore((state) => state.loaded && state.sessionToken === currentToken)
   const blocksError = useBlockStore((state) => state.error)
   const activeChannelId = useChannelStore((s) => s.activeChannelId)
+  const serverUrl = getApiBaseUrl()
   const bottomRef = useRef<HTMLDivElement>(null)
   const [messages, setMessages] = useState<Message[]>([])
+  const deliveryEntries = useSyncExternalStore(messageDelivery.subscribe, messageDelivery.snapshot)
+  const syncReaction = useMemo(() => createReactionSync({
+    fetch: (id) => apiFetch(`/api/messages/${encodeURIComponent(id)}/reactions`),
+    current: () => currentToken !== null && useAuthStore.getState().token === currentToken && useChannelStore.getState().activeChannelId === activeChannelId && getApiBaseUrl() === serverUrl,
+    apply: (id, reactions) => setMessages((previous) => previous.map((msg) => msg.id === id ? { ...msg, reactions } : msg)),
+  }), [activeChannelId, currentToken, serverUrl])
+  const refreshReaction = useCallback((id: string) => {
+    const userId = useAuthStore.getState().user?.id
+    if (userId) void syncReaction(id, userId).catch(() => toast.error('Failed to refresh reactions'))
+  }, [syncReaction])
   const [loading, setLoading] = useState(true)
   const [usersMap, setUsersMap] = useState<Record<string, any>>({})
   const usersMapRef = useRef<Record<string, any>>({})
@@ -139,11 +156,15 @@ export function MessageList() {
   // Fetch messages
   useEffect(() => {
     if (!activeChannelId) return
+    let active = true
+    const isCurrent = () => active && useAuthStore.getState().token === currentToken && useChannelStore.getState().activeChannelId === activeChannelId && getApiBaseUrl() === serverUrl
+    setMessages([])
     setLoading(true)
 
     apiFetch(`/api/channels/${activeChannelId}/messages?limit=50`)
       .then((res) => res.json())
       .then((data) => {
+        if (!isCurrent()) return
         if (Array.isArray(data)) {
           const normalized: Message[] = data.map((item: any) => {
             const authorObj = item.authorId ? usersMapRef.current[item.authorId] : undefined
@@ -168,17 +189,19 @@ export function MessageList() {
             seen.add(m.id)
             return true
           })
-          setMessages(unique.reverse())
+          setMessages((live) => mergeMessageHistory(unique.reverse(), live))
         } else {
           setMessages([])
         }
         setLoading(false)
       })
       .catch((err) => {
+        if (!isCurrent()) return
         console.error(err)
         setLoading(false)
       })
-  }, [activeChannelId])
+    return () => { active = false }
+  }, [activeChannelId, currentToken, serverUrl])
 
   // Subscribe to WebSocket messages
   useEffect(() => {
@@ -203,6 +226,8 @@ export function MessageList() {
         const channelId = (payload.channelId || message.channelId || nested?.channelId) as string
         const id = (nested?.id || payload.id) as string
         const authorId = (nested?.authorId || payload.authorId) as string
+        const requestId = (nested?.requestId || payload.requestId) as string | undefined
+        if (requestId && authorId && id) messageDelivery.confirm(requestId, authorId, id)
         const authorObj = authorId ? usersMapRef.current[authorId] : undefined
         const authorName = (nested?.authorName || payload.authorName || authorObj?.displayName || authorObj?.username) as string | undefined
         const authorAvatarUrl = (nested?.authorAvatarUrl || payload.authorAvatarUrl || nested?.author_avatar_url || payload.author_avatar_url || authorObj?.avatarUrl) as string | undefined
@@ -229,10 +254,6 @@ export function MessageList() {
           }
           setMessages((prev) => {
             if (prev.some((m) => m.id === id)) return prev
-            // Also deduplicate identical author/content in close timeframe
-            if (prev.some((m) => m.channelId === channelId && m.authorId === authorId && m.content === content && Math.abs(new Date(m.createdAt).getTime() - new Date(createdAt).getTime()) < 1500)) {
-              return prev
-            }
             return [...prev, newMessage]
           })
         }
@@ -271,72 +292,9 @@ export function MessageList() {
         }
       }
 
-      if (message.type === 'reaction_add') {
-        const payload = (message.payload || {}) as Record<string, any>
-        const channelId = (payload.channelId || message.channelId) as string
-        const messageId = payload.messageId as string
-        const emoji = payload.emoji as string
-        const senderId = payload.user?.id || payload.userId
-
-        const currentUserId = useAuthStore.getState().user?.id
-        if (senderId && senderId === currentUserId) return
-
-        if (channelId === activeChannelId && messageId && emoji) {
-          setMessages((prev) =>
-            prev.map((msg) => {
-              if (msg.id === messageId) {
-                const reactions = msg.reactions || []
-                const existing = reactions.find((r) => r.emoji === emoji)
-                if (existing) {
-                  return {
-                    ...msg,
-                    reactions: reactions.map((r) =>
-                      r.emoji === emoji ? { ...r, count: r.count + 1 } : r
-                    ),
-                  }
-                } else {
-                  return {
-                    ...msg,
-                    reactions: [...reactions, { emoji, count: 1, reacted: false }],
-                  }
-                }
-              }
-              return msg
-            })
-          )
-        }
-      }
-
-      if (message.type === 'reaction_remove') {
-        const payload = (message.payload || {}) as Record<string, any>
-        const channelId = (payload.channelId || message.channelId) as string
-        const messageId = payload.messageId as string
-        const emoji = payload.emoji as string
-        const senderId = payload.userId || payload.user?.id
-
-        const currentUserId = useAuthStore.getState().user?.id
-        if (senderId && senderId === currentUserId) return
-
-        if (channelId === activeChannelId && messageId && emoji) {
-          setMessages((prev) =>
-            prev.map((msg) => {
-              if (msg.id === messageId) {
-                const reactions = msg.reactions || []
-                return {
-                  ...msg,
-                  reactions: reactions
-                    .map((r) =>
-                      r.emoji === emoji
-                        ? { ...r, count: r.count - 1 }
-                        : r
-                    )
-                    .filter((r) => r.count > 0),
-                }
-              }
-              return msg
-            })
-          )
-        }
+      if (message.type === 'reaction_changed') {
+        const payload = (message.payload || {}) as { channelId?: string; messageId?: string }
+        if (payload.channelId === activeChannelId && payload.messageId) refreshReaction(payload.messageId)
       }
 
       if (message.type === 'user_role_updated') {
@@ -368,27 +326,22 @@ export function MessageList() {
     })
 
     return unsubscribe
-  }, [activeChannelId, subscribe, fetchRoles])
+  }, [activeChannelId, subscribe, fetchRoles, refreshReaction])
 
   // Auto-scroll to bottom
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length])
 
-  // Optimistic reaction updates dispatched through parent state to prevent direct prop mutation
-  const handleUpdateReactions = useCallback((messageId: string, newReactions: Reaction[]) => {
-    setMessages((prev) =>
-      prev.map((msg) =>
-        msg.id === messageId ? { ...msg, reactions: newReactions } : msg
-      )
-    )
-  }, [])
-
   const handleOpenLightbox = useCallback((url: string, filename?: string) => {
     setLightboxImage({ url, filename })
   }, [])
 
-  const shownMessages = visibleMessages(messages, blocked, blocksLoaded)
+  const messageIds = new Set(messages.map((message) => message.id))
+  const pendingMessages: Message[] = deliveryEntries
+    .filter((entry) => entry.session === currentDeliverySession() && entry.channelId === activeChannelId && !messageIds.has(entry.id))
+    .map((entry) => ({ ...entry, deliveryStatus: entry.status }))
+  const shownMessages = visibleMessages([...messages, ...pendingMessages], blocked, blocksLoaded)
   if (!activeChannelId) {
     return (
       <div className="flex-1 flex items-center justify-center text-[var(--color-text-muted)]">
@@ -451,7 +404,7 @@ export function MessageList() {
                   roles={roles}
                   isStacked={isStacked}
                   onOpenLightbox={handleOpenLightbox}
-                  onUpdateReactions={handleUpdateReactions}
+                  onRefreshReactions={refreshReaction}
                 />
               )
             })}
@@ -477,19 +430,20 @@ const MessageItem = memo(function MessageItem({
   roles,
   isStacked = false,
   onOpenLightbox,
-  onUpdateReactions,
+  onRefreshReactions,
 }: {
   message: Message
   usersMap: Record<string, any>
   roles: any[]
   isStacked?: boolean
   onOpenLightbox: (url: string, filename?: string) => void
-  onUpdateReactions: (messageId: string, newReactions: Reaction[]) => void
+  onRefreshReactions: (messageId: string) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [content, setContent] = useState(message.content)
   const [showMenu, setShowMenu] = useState(false)
   const [showReactionPicker, setShowReactionPicker] = useState(false)
+  const [reacting, setReacting] = useState(false)
   const currentUserId = useAuthStore((s) => s.user?.id)
   const isOwn = message.authorId === currentUserId
   const reactions = message.reactions || []
@@ -522,15 +476,8 @@ const MessageItem = memo(function MessageItem({
   })()
 
   const handleAddReaction = async (emoji: string) => {
-    const prevReactions = [...reactions]
-    const existing = reactions.find((r) => r.emoji === emoji)
-    const nextReactions: Reaction[] = existing
-      ? reactions.map((r) =>
-          r.emoji === emoji ? { ...r, count: r.count + 1, reacted: true } : r
-        )
-      : [...reactions, { emoji, count: 1, reacted: true }]
-    onUpdateReactions(message.id, nextReactions)
-
+    if (reacting) return
+    setReacting(true)
     try {
       const res = await apiFetch(`/api/messages/${message.id}/reactions`, {
         method: 'POST',
@@ -540,28 +487,19 @@ const MessageItem = memo(function MessageItem({
       if (!res.ok) {
         throw new Error(`Failed to add reaction: ${res.statusText}`)
       }
-      const data = await res.json()
-      if (Array.isArray(data)) {
-        const syncedReactions: Reaction[] = data.map((item: any) => ({
-          emoji: item.emoji,
-          count: item.count,
-          reacted: Array.isArray(item.users) && item.users.some((u: any) => u.id === currentUserId),
-        }))
-        onUpdateReactions(message.id, syncedReactions)
-      }
+      onRefreshReactions(message.id)
     } catch (err) {
       console.error('Failed to add reaction:', err)
-      onUpdateReactions(message.id, prevReactions)
+      toast.error('Failed to add reaction')
+      onRefreshReactions(message.id)
+    } finally {
+      setReacting(false)
     }
   }
 
   const handleRemoveReaction = async (emoji: string) => {
-    const prevReactions = [...reactions]
-    const nextReactions: Reaction[] = reactions
-      .map((r) => (r.emoji === emoji ? { ...r, count: r.count - 1, reacted: false } : r))
-      .filter((r) => r.count > 0)
-    onUpdateReactions(message.id, nextReactions)
-
+    if (reacting) return
+    setReacting(true)
     try {
       const res = await apiFetch(`/api/messages/${message.id}/reactions/${encodeURIComponent(emoji)}`, {
         method: 'DELETE',
@@ -569,18 +507,13 @@ const MessageItem = memo(function MessageItem({
       if (!res.ok) {
         throw new Error(`Failed to remove reaction: ${res.statusText}`)
       }
-      const data = await res.json()
-      if (Array.isArray(data)) {
-        const syncedReactions: Reaction[] = data.map((item: any) => ({
-          emoji: item.emoji,
-          count: item.count,
-          reacted: Array.isArray(item.users) && item.users.some((u: any) => u.id === currentUserId),
-        }))
-        onUpdateReactions(message.id, syncedReactions)
-      }
+      onRefreshReactions(message.id)
     } catch (err) {
       console.error('Failed to remove reaction:', err)
-      onUpdateReactions(message.id, prevReactions)
+      toast.error('Failed to remove reaction')
+      onRefreshReactions(message.id)
+    } finally {
+      setReacting(false)
     }
   }
 
@@ -792,6 +725,15 @@ const MessageItem = memo(function MessageItem({
           )}
 
           {/* Reactions - only show if there are actual reactions */}
+          {message.deliveryStatus === 'sending' && <div className="text-xs text-[var(--color-text-muted)]">Sending…</div>}
+          {message.deliveryStatus === 'failed' && (
+            <div className="text-xs text-red-400" role="status">
+              Not confirmed.{' '}
+              <button type="button" className="underline" onClick={() => message.requestId && void messageDelivery.retry(message.requestId)}>
+                Retry
+              </button>
+            </div>
+          )}
           {reactions.length > 0 && (
             <div className="mt-1 relative">
               <ReactionDisplay
@@ -815,7 +757,7 @@ const MessageItem = memo(function MessageItem({
         </div>
 
         {/* Action buttons */}
-        <div className="opacity-0 group-hover:opacity-100 flex items-start gap-1 transition-opacity">
+        {(!message.deliveryStatus || message.deliveryStatus === 'sent') && <div className="opacity-0 group-hover:opacity-100 flex items-start gap-1 transition-opacity">
           <button
             onClick={() => setShowReactionPicker(!showReactionPicker)}
             className="p-1.5 rounded hover:bg-[var(--color-bg-active)] transition-colors"
@@ -846,7 +788,7 @@ const MessageItem = memo(function MessageItem({
               <Edit2 size={16} className="text-[var(--color-text-muted)]" />
             </button>
           )}
-        </div>
+        </div>}
       </div>
     </div>
   )

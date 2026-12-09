@@ -269,7 +269,7 @@ export function RegisterForm({ onSuccess, initialInviteCode = '' }: AuthFormProp
         </div>
         <p className="text-[11px] text-[var(--color-text-muted)] flex items-center gap-1">
           <Sparkles size={12} className="text-amber-400" />
-          First account created is automatically granted Server Admin.
+          New server? Enter the setup code from the server log to create the admin account.
         </p>
       </div>
 

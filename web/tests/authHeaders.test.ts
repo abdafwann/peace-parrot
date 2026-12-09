@@ -30,3 +30,11 @@ test('refuses redirects for login and authenticated API requests', () => {
   assert.equal(authenticatedRequestInit('/api/auth/login', undefined, null)?.redirect, 'error')
   assert.equal(authenticatedRequestInit('/api/channels', undefined, 'session-token')?.redirect, 'error')
 })
+
+test('session endpoints under /api/auth/ carry the token', () => {
+  for (const path of ['/api/auth/logout', '/api/auth/logout-all', '/api/auth/password']) {
+    const init = authenticatedRequestInit(path, { method: 'POST' }, 'session-token')
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer session-token', path)
+  }
+  assert.equal(new Headers(authenticatedRequestInit('/api/auth/register', undefined, 'session-token')?.headers).get('Authorization'), null)
+})

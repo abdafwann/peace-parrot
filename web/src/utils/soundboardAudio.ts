@@ -16,18 +16,14 @@ export interface SoundboardItem {
   createdAt?: string
 }
 
+// resolveAudioUrl only allows local blobs/data and this server's /uploads/
+// files; legacy rows pointing at third-party hosts are not fetched.
 export function resolveAudioUrl(url?: string): string | undefined {
   if (!url) return undefined
   if (url.startsWith('data:') || url.startsWith('blob:')) return url
   const base = getApiBaseUrl()
-  if (url.startsWith('http://localhost:8080')) {
-    const relPath = url.substring('http://localhost:8080'.length)
-    return `${base}${relPath}`
-  }
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    return url
-  }
-  return `${base}${url.startsWith('/') ? '' : '/'}${url}`
+  const path = localUploadPath(url, base)
+  return path ? `${base}${path}` : undefined
 }
 
 export const DEFAULT_SOUNDBOARD: SoundboardItem[] = [

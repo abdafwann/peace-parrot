@@ -32,6 +32,9 @@ import { ConfirmModal } from './ConfirmModal'
 import { toast } from '../stores/toastStore'
 import { apiFetch } from '../utils/config'
 
+// Admin and Member carry meaning on the server; other roles are badges.
+const BUILTIN_ROLE_IDS = new Set(['role-admin', 'role-member'])
+
 interface ServerSettingsModalProps {
   isOpen: boolean
   onClose: () => void
@@ -75,7 +78,6 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
   const [editRoleName, setEditRoleName] = useState('Admin')
   const [editRoleColor, setEditRoleColor] = useState('#10B981')
   const [editRoleIcon, setEditRoleIcon] = useState('')
-  const [editRolePerms, setEditRolePerms] = useState<number>(1023)
   const [isCreatingRole, setIsCreatingRole] = useState(false)
   const [isUploadingRoleIcon, setIsUploadingRoleIcon] = useState(false)
   const roleIconInputRef = useRef<HTMLInputElement>(null)
@@ -185,7 +187,6 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
       setEditRoleName(cur.name)
       setEditRoleColor(cur.color || '#10B981')
       setEditRoleIcon(cur.iconUrl || '')
-      setEditRolePerms(cur.permissions ?? 67)
     }
   }, [selectedRoleId, roles])
 
@@ -392,7 +393,10 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
   // Role management actions
   const handleCreateRole = async () => {
     setIsCreatingRole(true)
-    const newRole = await createRole('new role', '#10B981', '✨', 67)
+    const taken = new Set(roles.map((r) => r.name.toLowerCase()))
+    let name = 'new role'
+    for (let i = 2; taken.has(name); i++) name = `new role ${i}`
+    const newRole = await createRole(name, '#10B981', '✨', 0)
     setIsCreatingRole(false)
     if (newRole) {
       setSelectedRoleId(newRole.id)
@@ -403,7 +407,7 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
   }
 
   const handleSaveRole = async () => {
-    const ok = await updateRole(selectedRoleId, editRoleName, editRoleColor, editRoleIcon, editRolePerms)
+    const ok = await updateRole(selectedRoleId, editRoleName, editRoleColor, editRoleIcon, 0)
     if (ok) {
       toast.success(`Saved ${editRoleName} role settings!`)
     } else {
@@ -429,7 +433,7 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
     setConfirmDialog({
       isOpen: true,
       title: 'Delete Role',
-      message: `Are you sure you want to delete role "${roleName}"? Members with this role will lose its permissions.`,
+      message: `Are you sure you want to delete role "${roleName}"? Members with this role will become Members.`,
       confirmText: 'Delete Role',
       isDanger: true,
       onConfirm: async () => {
@@ -922,10 +926,10 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
                               <span style={{ color: editRoleColor }}>{editRoleName}</span>
                             </h3>
                             <p className="text-xs text-slate-400">
-                              Customize badge flair, colors, and server permissions
+                              Customize badge name, color, and icon
                             </p>
                           </div>
-                          {selectedRole.id !== 'role-admin' && (
+                          {!BUILTIN_ROLE_IDS.has(selectedRole.id) && (
                             <button
                               type="button"
                               onClick={() => handleDeleteRole(selectedRole.id, selectedRole.name)}
@@ -947,7 +951,9 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
                             value={editRoleName}
                             onChange={(e) => setEditRoleName(e.target.value)}
                             maxLength={32}
-                            className="w-full px-4 py-2.5 rounded-xl bg-black/40 text-slate-100 border border-white/10 text-sm font-semibold focus:outline-none focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20"
+                            disabled={BUILTIN_ROLE_IDS.has(selectedRole.id)}
+                            title={BUILTIN_ROLE_IDS.has(selectedRole.id) ? 'Built-in roles cannot be renamed' : undefined}
+                            className="w-full px-4 py-2.5 rounded-xl bg-black/40 text-slate-100 border border-white/10 text-sm font-semibold focus:outline-none focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60 disabled:cursor-not-allowed"
                           />
                         </div>
 
@@ -1048,51 +1054,11 @@ export function ServerSettingsModal({ isOpen, onClose }: ServerSettingsModalProp
                           </div>
                         </div>
 
-                        {/* Permissions Checklist */}
-                        <div className="space-y-2">
-                          <label className="text-xs font-bold uppercase tracking-wider text-slate-300 block">
-                            Permissions Matrix
-                          </label>
-                          <div className="space-y-2">
-                            {[
-                              { id: 1, label: 'Administrator', desc: 'Grants all permissions and bypasses server limits' },
-                              { id: 2, label: 'Manage Server', desc: 'Change server branding, icon, and rate limits' },
-                              { id: 4, label: 'Manage Channels', desc: 'Create, reorder, edit topics, and delete channels' },
-                              { id: 8, label: 'Kick Members', desc: 'Remove disruptive users from the community' },
-                              { id: 16, label: 'Ban Members', desc: 'Permanently blacklist malicious users' },
-                              { id: 32, label: 'Mute Members', desc: 'Mute members in voice until an administrator unmutes them' },
-                              { id: 64, label: 'Send Messages', desc: 'Post text messages and attachments in channels' },
-                              { id: 128, label: 'Connect Voice', desc: 'Join voice channels and transmit microphone audio' },
-                            ].map((perm) => {
-                              const isChecked = (editRolePerms & perm.id) === perm.id
-                              return (
-                                <label
-                                  key={perm.id}
-                                  className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-white/5 hover:border-white/15 cursor-pointer transition-colors"
-                                >
-                                  <div>
-                                    <div className="text-xs font-bold text-slate-200">
-                                      {perm.label}
-                                    </div>
-                                    <div className="text-[11px] text-slate-400 mt-0.5">{perm.desc}</div>
-                                  </div>
-                                  <input
-                                    type="checkbox"
-                                    checked={isChecked}
-                                    onChange={(e) => {
-                                      if (e.target.checked) {
-                                        setEditRolePerms((prev) => prev | perm.id)
-                                      } else {
-                                        setEditRolePerms((prev) => prev & ~perm.id)
-                                      }
-                                    }}
-                                    className="w-4 h-4 accent-emerald-500 cursor-pointer"
-                                  />
-                                </label>
-                              )
-                            })}
-                          </div>
-                        </div>
+                        <p className="text-xs text-slate-400 p-3.5 rounded-xl bg-black/40 border border-white/5">
+                          {selectedRole.id === 'role-admin'
+                            ? 'Admins manage the server, channels, roles, and members, and can mute, kick, or ban.'
+                            : 'Roles other than Admin are badges: they change how a member looks, not what they can do.'}
+                        </p>
 
                         {/* Save Role Button */}
                         <div className="flex justify-end pt-3 border-t border-white/10">

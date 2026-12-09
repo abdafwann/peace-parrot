@@ -10,6 +10,8 @@ import { shouldEnableMicrophone } from '../utils/microphoneState'
 import { useBlockStore } from '../stores/blockStore'
 import { useAuthStore } from '../stores/authStore'
 import { remoteUserGain } from '../utils/blockBehavior'
+import { fetchIceServers } from '../utils/iceServers'
+import { apiFetch } from '../utils/config'
 
 interface UserAudioNode {
   userId: string
@@ -56,13 +58,10 @@ export function useSFU() {
       try {
         console.log('[useSFU] Initializing SFU connection for channel:', activeChanId)
 
-        // 1. Create PeerConnection
-        const pc = new RTCPeerConnection({
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-          ],
-        })
+        // 1. Create PeerConnection with the server's STUN/TURN servers
+        const iceServers = await fetchIceServers((path) => apiFetch(path))
+        if (!isMounted) return
+        const pc = new RTCPeerConnection({ iceServers })
         pcRef.current = pc
         isRemoteSetRef.current = false
         iceBufferRef.current = []

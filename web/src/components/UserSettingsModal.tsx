@@ -17,8 +17,10 @@ import {
   Upload,
   Image as ImageIcon,
   Radio,
+  KeyRound,
 } from 'lucide-react'
 import { useAuthStore } from '../stores/authStore'
+import { ChangePasswordForm } from './ChangePasswordForm'
 import { useThemeStore } from '../stores/themeStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import {
@@ -34,7 +36,7 @@ interface UserSettingsModalProps {
   onClose: () => void
 }
 
-type TabType = 'profile' | 'voice' | 'notifications' | 'appearance'
+type TabType = 'profile' | 'security' | 'voice' | 'notifications' | 'appearance'
 
 const AVATAR_GRADIENT_PRESETS = [
   { id: 'parrot-emerald', name: 'Emerald Forest', bg: 'linear-gradient(135deg, #10b981, #059669)' },
@@ -310,7 +312,10 @@ export function UserSettingsModal({ isOpen, onClose }: UserSettingsModalProps) {
     updateSettings({ desktopNotifications: granted })
   }
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    // End the session on the server so the token stops working everywhere;
+    // log out locally even if the server cannot be reached.
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined)
     logout()
     onClose()
     window.location.reload()
@@ -366,6 +371,12 @@ export function UserSettingsModal({ isOpen, onClose }: UserSettingsModalProps) {
                   onClick={() => setActiveTab('profile')}
                   icon={<UserIcon size={16} />}
                   label="Profile & Identity"
+                />
+                <NavTabButton
+                  active={activeTab === 'security'}
+                  onClick={() => setActiveTab('security')}
+                  icon={<KeyRound size={16} />}
+                  label="Account Security"
                 />
                 <NavTabButton
                   active={activeTab === 'voice'}
@@ -434,6 +445,12 @@ export function UserSettingsModal({ isOpen, onClose }: UserSettingsModalProps) {
                     <span>My Profile & Account</span>
                   </>
                 )}
+                {activeTab === 'security' && (
+                  <>
+                    <KeyRound size={20} className="text-emerald-400" />
+                    <span>Account Security</span>
+                  </>
+                )}
                 {activeTab === 'voice' && (
                   <>
                     <Mic size={20} className="text-emerald-400" />
@@ -455,6 +472,7 @@ export function UserSettingsModal({ isOpen, onClose }: UserSettingsModalProps) {
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 {activeTab === 'profile' && 'Personalize your card banner, avatar, bio, and display name'}
+                {activeTab === 'security' && 'Change your password and sign out your other devices'}
                 {activeTab === 'voice' && 'Configure WebRTC noise suppression, devices, and push-to-talk keybinds'}
                 {activeTab === 'notifications' && 'Tune in-app sound feedback chimes and OS desktop alerts'}
                 {activeTab === 'appearance' && 'Customize theme modes and message density'}
@@ -1019,6 +1037,12 @@ export function UserSettingsModal({ isOpen, onClose }: UserSettingsModalProps) {
             {/* ========================================================================= */}
             {/* TAB 3: Notifications & Sounds */}
             {/* ========================================================================= */}
+            {activeTab === 'security' && (
+              <div className="max-w-2xl space-y-7">
+                <ChangePasswordForm />
+              </div>
+            )}
+
             {activeTab === 'notifications' && (
               <div className="max-w-2xl space-y-7">
                 {/* Desktop Notifications Permission Card */}

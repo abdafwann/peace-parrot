@@ -10,8 +10,7 @@ export type WSEventType =
   | 'message'
   | 'message_edit'
   | 'message_delete'
-  | 'reaction_add'
-  | 'reaction_remove'
+  | 'reaction_changed'
   | 'typing_start'
   | 'typing_stop'
   | 'user_online'
@@ -83,7 +82,7 @@ interface WebSocketState {
   stopTyping: (channelId: string) => void
 }
 
-import { getWsUrl, probeAndAutoFallbackEndpoint } from '../utils/config'
+import { apiFetch, getWsUrl, probeAndAutoFallbackEndpoint } from '../utils/config'
 
 const RECONNECT_DELAY = 3000
 
@@ -118,8 +117,10 @@ export const useWebSocketStore = create<WebSocketState>()(
         try {
           console.log('[WS] Connecting to:', currentWsUrl)
           const ws = new WebSocket(currentWsUrl, ['roompeak-auth', token])
+          let opened = false
 
           ws.onopen = () => {
+            opened = true
             console.log('[WS] Connected successfully to:', currentWsUrl)
             set({ isConnected: true, isConnecting: false, socket: ws, error: null })
 
@@ -171,6 +172,13 @@ export const useWebSocketStore = create<WebSocketState>()(
             // If non-localhost failed, probe localhost fallback
             if (!currentWsUrl.includes('localhost:8080') && !currentWsUrl.includes('127.0.0.1:8080')) {
               probeAndAutoFallbackEndpoint().catch(() => {})
+            }
+
+            // A rejected handshake (e.g. the session was revoked while this
+            // device slept) looks like a plain network error to the browser.
+            // Ask the API: a 401 there signs out and stops the reconnect loop.
+            if (!opened) {
+              apiFetch('/api/users/me').catch(() => {})
             }
 
             // Don't reconnect if manually closed

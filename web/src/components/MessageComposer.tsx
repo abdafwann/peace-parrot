@@ -5,6 +5,7 @@ import { useAuthStore } from '../stores/authStore'
 import { toast } from '../stores/toastStore'
 import { apiFetch } from '../utils/config'
 import { PrivateImage } from './PrivateImage'
+import { currentDeliverySession, messageDelivery } from '../stores/messageDeliveryStore'
 import {
   Send,
   Paperclip,
@@ -42,7 +43,6 @@ export function MessageComposer() {
   const isTypingRef = useRef(false)
   const dragCounterRef = useRef(0)
 
-  const send = useWebSocketStore((s) => s.send)
   const startTyping = useWebSocketStore((s) => s.startTyping)
   const stopTyping = useWebSocketStore((s) => s.stopTyping)
   const token = useAuthStore((s) => s.token)
@@ -136,44 +136,24 @@ export function MessageComposer() {
     setSending(true)
     const messageToSend = message.trim()
     const currentAttachments = [...attachments]
-    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const user = useAuthStore.getState().user
+    if (!user || !token) {
+      setSending(false)
+      return
+    }
 
     setMessage('')
     setAttachments([])
 
-    const wsConnected = useWebSocketStore.getState().isConnected
-
-    if (wsConnected) {
-      // Send message via WebSocket
-      send({
-        type: 'message',
-        channelId: activeChannelId,
-        payload: {
-          channelId: activeChannelId,
-          id: tempId,
-          content: messageToSend,
-          attachments: currentAttachments,
-        },
-      })
-    } else {
-      // Fallback only if WebSocket is disconnected
-      try {
-        await apiFetch(`/api/channels/${activeChannelId}/messages`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            content: messageToSend,
-            attachments: currentAttachments,
-          }),
-        })
-      } catch (err: any) {
-        toast.error(err.message || 'Failed to send message')
-      }
-    }
-
+    void messageDelivery.submit({
+      requestId: crypto.randomUUID(),
+      channelId: activeChannelId,
+      authorId: user.id,
+      content: messageToSend,
+      attachments: currentAttachments,
+      createdAt: new Date().toISOString(),
+      session: currentDeliverySession(),
+    })
     setSending(false)
     inputRef.current?.focus()
   }
